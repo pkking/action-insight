@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchAdaptiveJobsForRunAttempt, InvalidJobsResponseError } from './github-jobs';
+import { fetchAdaptiveJobsForRunAttempt, InvalidJobsResponseError, jobWithAttemptScope } from './github-jobs';
 import { withRetry } from './collect';
 
 const jobs = (count: number, offset = 0) => Array.from({ length: count }, (_, id) => ({
@@ -16,7 +16,37 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('jobWithAttemptScope', () => {
+  it('fills a missing attempt for a matching run without mutating the job', () => {
+    const job = { run_id: 42, name: 'job' };
+    expect(jobWithAttemptScope(job, 42, 2)).toEqual({ ...job, run_attempt: 2 });
+    expect(job).toEqual({ run_id: 42, name: 'job' });
+  });
+
+  it('does not fill an attempt for a different run', () => {
+    const job = { run_id: 43 };
+    expect(jobWithAttemptScope(job, 42, 2)).toBe(job);
+  });
+
+  it('leaves an explicit matching attempt unchanged', () => {
+    const job = { run_id: 42, run_attempt: 2 };
+    expect(jobWithAttemptScope(job, 42, 2)).toBe(job);
+  });
+
+  it('preserves an explicit conflicting attempt', () => {
+    const job = { run_id: 42, run_attempt: 3 };
+    expect(jobWithAttemptScope(job, 42, 2)).toBe(job);
+    expect(job.run_attempt).toBe(3);
+  });
+});
+
 describe('adaptive GitHub jobs pagination', () => {
+  it('binds first-attempt jobs to attempt 1, even if the run is rerun concurrently', async () => {
+    const request = vi.fn().mockResolvedValue({ data: { jobs: [] } });
+    await fetch(request, 1);
+    expect(request.mock.calls[0][0]).toContain('/attempts/{attempt_number}/jobs');
+    expect(request.mock.calls[0][1].attempt_number).toBe(1);
+  });
   it('keeps the normal 100-job page size, including a terminal empty page', async () => {
     const data = jobs(200);
     const request = vi.fn(async (_route: string, p: Page) => ({
