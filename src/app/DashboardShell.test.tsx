@@ -737,30 +737,24 @@ describe('DashboardShell', () => {
     expect(screen.getByText(/No valid queue samples in range/i)).toBeInTheDocument();
   });
 
-  // Regression (reported at ?tab=queue&repo=vllm-project/vllm-ascend): a sparse
-  // resource model only sampled on some days pivots to an ABSENT key on the
-  // days without samples (undefined in Recharts), and <Line> must opt into
-  // connectNulls or the polyline visually breaks. The old `Line: () => null`
-  // mock swallowed every Line prop, so a connectNulls regression could never
-  // fail here.
-  it('Queue tab: sparse model leaves an absent key on its gap day and Line uses connectNulls', () => {
+  // Unknown queue timing must remain a gap rather than a continuous trend.
+  it('Queue tab: null P90 leaves a gap in the model line', () => {
     const result = {
       ...queueResult(),
       cards: { ...queueResult().cards, distinctResourceModelCount: 2 },
       series: [
         { date: '2026-01-01', resourceModel: 'npu-a3', p90: 900 },
         { date: '2026-01-02', resourceModel: 'npu-a2', p90: 300 },
+        { date: '2026-01-02', resourceModel: 'npu-a3', p90: null },
         { date: '2026-01-03', resourceModel: 'npu-a3', p90: 950 },
       ],
     };
     render(<DashboardShell repoOptions={repoOptions} result={result} searchParams={{}} />);
 
-    // (a) The sparse model's Line opts into connectNulls.
-    expect(screen.getByTestId('line-npu-a3').getAttribute('data-connect-nulls')).toBe('true');
+    expect(screen.getByTestId('line-npu-a3').getAttribute('data-connect-nulls')).toBe('false');
     expect(screen.getByTestId('line-npu-a3').getAttribute('data-dot')).toBe('true');
 
-    // (b) The pivot data passed to LineChart still has the 2026-01-02 row, but
-    // npu-a3's key is absent on it — the null source of the reported break.
+    // The null P90 is omitted from the pivot, but the day remains present.
     const chartData = JSON.parse(
       screen.getByTestId('cost-chart').getAttribute('data-chart-data') ?? '[]',
     ) as Array<Record<string, unknown>>;

@@ -1637,7 +1637,7 @@ function QueueBody({
                 <Tooltip formatter={(value) => fmtSeconds(Number(value))} />
                 <Legend />
                 {modelsInSeries.map((m) => (
-                  <Line key={m} type="monotone" dataKey={m} stroke={modelColors.get(m)} strokeWidth={2} dot={{ r: 3 }} connectNulls />
+                  <Line key={m} type="monotone" dataKey={m} stroke={modelColors.get(m)} strokeWidth={2} dot={{ r: 3 }} />
                 ))}
               </LineChart>
             </ResponsiveContainer>
