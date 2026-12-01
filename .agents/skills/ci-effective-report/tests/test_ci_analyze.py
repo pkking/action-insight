@@ -139,6 +139,19 @@ class FetchRunsTests(unittest.TestCase):
             self.assertFalse(any("speedup" in str(cell).lower() or "delta" in str(cell).lower() for sheet in workbook for row in sheet.values for cell in row if cell is not None))
             workbook.close()
 
+            # Exercise the actual embedded JavaScript against the generated artifact.
+            # A rerun-only slice has no valid E2E samples, but retains Runtime.
+            import subprocess
+            html_path = Path(directory) / "drilldown.html"
+            MODULE.write_drilldown_html(html_path, {"o/r": {"runs": [runs[1]], "jobs": jobs}},
+                                        "2026-10-01", "2026-10-01", None, "", 60)
+            script = html_path.read_text().split('<script>', 1)[1].split('</script>', 1)[0]
+            harness = """\nconst elements = {};\nglobalThis.document = {getElementById: id => elements[id] ||= {innerHTML:''}};\n""" + script + "\nconsole.log(JSON.stringify({stats: renderStats('o/r'), rows: elements.rows0.innerHTML}));"
+            rendered = json.loads(subprocess.run(["node", "-e", harness], check=True, capture_output=True, text=True).stdout)
+            self.assertIn('- (0/1)', rendered['stats'])
+            self.assertNotIn('0% (0/1)', rendered['stats'])
+            self.assertIn('<td class="num">-</td><td class="num">89.3</td>', rendered['rows'])
+
     def test_untrusted_evidence_and_parent_fallback_are_unknown(self):
         rows = []
         for evidence in (None, {"version": 2, "runtime_seconds": 1},
@@ -151,6 +164,24 @@ class FetchRunsTests(unittest.TestCase):
         result = MODULE.fetch_runs(Client(), [1], "2026-10-01", "2026-10-01")
         self.assertEqual([r["attempt_runtime_seconds"] for r in result], [None, None, None, 0])
         self.assertTrue(all(r["duration_seconds"] is None for r in result))
+
+
+class IssueTimingTests(unittest.TestCase):
+    def test_unknown_and_zero_duration_and_independent_wait(self):
+        runs = [_run(i, "CI", 100) for i in range(1, 4)]
+        jobs = [_job(i, i, "waiter", None, started="2026-07-15T11:00:00Z") for i in range(1, 4)]
+        issues = MODULE.generate_top_issues(runs, jobs, [], None, min_duration=0)
+        self.assertFalse(any('关键路径' in i['title'] for i in issues))
+        self.assertTrue(any('排队瓶颈' in i['title'] for i in issues))
+        jobs[0]['duration_seconds'] = 0
+        issues = MODULE.generate_top_issues(runs, jobs, [], None, min_duration=0)
+        cp = next(i for i in issues if '关键路径' in i['title'])
+        self.assertIn('（1 次）', cp['evidence'][0])
+        self.assertTrue(any('排队瓶颈' in i['title'] for i in MODULE.generate_top_issues(runs, jobs, [], None, min_duration=60)))
+
+    def test_comparison_empty_ci_average(self):
+        result = MODULE.analyze_comparison({'o/r': {'runs': [], 'jobs': [], 'pr_metrics': []}})
+        self.assertIsNone(result[0]['平均 CI 时长(分钟)'])
 
 
 class ConfigTests(unittest.TestCase):
@@ -713,7 +744,7 @@ class WriteDrilldownHtmlTests(unittest.TestCase):
     def test_empty_repos_data_produces_valid_html(self):
         MODULE.write_drilldown_html("/tmp/test-drilldown-empty.html", {}, "2026-07-01", "2026-07-31", {}, "t", min_minutes=DUR_MIN)
         html = Path("/tmp/test-drilldown-empty.html").read_text(encoding="utf-8")
-        self.assertIn("命中 <b>0</b> 个 run", html)
+        self.assertIn("显示 <b>0</b> 个 run", html)
 
     def test_title_and_tab_structure_per_repo(self):
         # two repos -> two tabs, each with a per-project header, no "下钻" wording in title

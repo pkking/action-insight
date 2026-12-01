@@ -1224,7 +1224,7 @@ def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
             "Job 失败率": round(conclusions.get("failure", 0) / total * 100, 1) if total else 0,
             "PR 数量": len(pr_metrics),
             "已合并 PR": merged_prs,
-            "平均 CI 时长(分钟)": safe_div(sum(ci_durations), len(ci_durations)) if ci_durations else 0,
+            "平均 CI 时长(分钟)": safe_div(sum(ci_durations), len(ci_durations)) if ci_durations else None,
             "主要触发类型": max(events, key=events.get) if events else "N/A",
         })
     return rows
@@ -1265,21 +1265,22 @@ def generate_top_issues(runs, jobs, steps, step_map, min_duration=0):
 
     for rid, run_jobs in jobs_by_run.items():
         # min_duration: 短 job 不参与"最长 job"统计，避免 0min label job 被选为关键路径
-        succ = [j for j in run_jobs if j.get("conclusion") == "success"
-                and (sec_to_min(j.get("duration_seconds")) or 0) >= min_duration]
+        succ = [(j, dm) for j in run_jobs if j.get("conclusion") == "success"
+                for dm in [sec_to_min(j.get("duration_seconds"))]
+                if dm is not None and dm >= min_duration]
         if succ:
-            longest = max(succ, key=lambda x: sec_to_min(x.get("duration_seconds")) or 0)
+            longest, _ = max(succ, key=lambda x: x[1])
             longest_job_counter[_norm_job_name(longest["name"])] += 1
         for j in run_jobs:
             if j.get("conclusion") != "success":
                 continue
             key = _norm_job_name(j["name"])
             dm = sec_to_min(j.get("duration_seconds"))
-            if dm and dm >= min_duration:
+            if dm is not None and dm >= min_duration:
                 job_dur[key].append(dm)
             qm = _calc_queue_min(j, run_by_id.get(rid, {}))
-            # 只对达到 min_duration 的 job 收集排队，避免短 job 的微小排队污染排队统计
-            if qm is not None and dm and dm >= min_duration:
+            # 启动前等待独立于执行时长及其门槛。
+            if qm is not None:
                 job_queue[key].append(qm)
                 if key not in worst_queue_run or qm > worst_queue_run[key][1]:
                     worst_queue_run[key] = (rid[0], qm)
@@ -1511,7 +1512,7 @@ def build_drilldown_data(repos_data: dict, step_map: dict | None = None, min_min
             steps_by_job[(s.get("run_id"), s.get("run_attempt"), s["job_id"])].append(s)
         for r in data.get("runs", []):
             dur = sec_to_min(r.get("duration_seconds"))
-            if dur is None or dur <= min_minutes:
+            if dur is not None and dur <= min_minutes:
                 continue
             # 按真实开始时间排序（chronological），揭示串/并行关系；缺失时间回退 created_at
             rjobs = sorted(
@@ -1557,13 +1558,14 @@ def build_drilldown_data(repos_data: dict, step_map: dict | None = None, min_min
                 "card_hours": sum(v for v in (_card_hours(j) for j in rjobs) if v is not None),
                 "cpu_hours": sum(v for v in (_cpu_hours(j) for j in rjobs) if v is not None),
                 "card_models": _model_summary(rjobs),
+                "runtime": sec_to_min(r.get("attempt_runtime_seconds")),
                 "timing_causes": _timing_causes(jobs_json),
                 "status": r.get("status", ""),
                 "conclusion": r.get("conclusion", ""),
                 "url": r.get("html_url", ""),
                 "jobs": jobs_json,
             })
-    out.sort(key=lambda x: -x["dur"])
+    out.sort(key=lambda x: -(x["dur"] if x["dur"] is not None else -1))
     # E2E 统计基于 >10min 样本；Job 启动前等待独立于 E2E 门槛。
     # 单 run 的排队 = 该 run 内各 job 排队的最大值（与 workflow 排队口径一致）。
     for repo, data in repos_data.items():
@@ -1708,7 +1710,7 @@ def write_drilldown_html(filepath, repos_data, date_from, date_to, step_map, api
   .btn-export:hover {{ background: #2c5cc5; }}
 </style></head><body>
 <h1>CI 效率报告</h1>
-<div class="meta">时间范围：<b>{date_from} ~ {date_to}</b> ｜ 阈值：&gt;{min_minutes}min ｜ 命中 <b>{n}</b> 个 run</div>
+<div class="meta">时间范围：<b>{date_from} ~ {date_to}</b> ｜ E2E &gt;{min_minutes}min 或 E2E 未知 ｜ 显示 <b>{n}</b> 个 run</div>
 <div class="legend"><span><i style="background:#f0a33a"></i>排队</span><span><i style="background:#4472C4"></i>运行</span><span style="color:#9ca3af">点 job 展开 step</span></div>
 <div class="tabs" id="tabs"></div>
 <div id="panels"></div>
@@ -1729,7 +1731,7 @@ function renderPanels(){{
   let h='<div class="repo-panel" id="panel'+ri+'">';
   h+='<h2>'+esc(REPOS[ri])+' CI效率报告</h2>';
   h+=renderStats(REPOS[ri])+renderResourcePool(REPOS[ri]);
-  h+='<div class="table-wrap"><table><thead><tr><th class="toggle"></th><th>代码仓</th><th>提交人</th><th>创建时间</th><th>结束时间</th><th>Workflow</th><th>耗时(min)</th><th>NPU卡时</th><th>CPU耗时</th><th>状态</th><th>Run URL</th></tr></thead><tbody id="rows'+ri+'"></tbody></table>'
+  h+='<div class="table-wrap"><table><thead><tr><th class="toggle"></th><th>代码仓</th><th>提交人</th><th>创建时间</th><th>结束时间</th><th>Workflow</th><th>E2E(min)</th><th>Runtime(min)</th><th>NPU卡时</th><th>CPU耗时</th><th>状态</th><th>Run URL</th></tr></thead><tbody id="rows'+ri+'"></tbody></table>'
   +'<div style="margin:8px 0"><button class="btn-export" onclick="exportCSV('+ri+')">导出 CSV</button></div></div>';
   document.getElementById('panels').innerHTML=h;
   renderRows(ri);
@@ -1762,9 +1764,9 @@ function renderRows(ri){{
   runs.forEach((r,li)=>{{
     h+='<tr class="run-row"><td class="toggle" onclick="toggleRun('+ri+','+li+')"><span class="arrow" id="ar'+ri+'_'+li+'">▶</span></td>'
       +'<td>'+esc(r.repo)+'</td><td>'+(r.author?esc(r.author):'<span class="muted">'+esc(r.event||'-')+'</span>')+'</td>'
-      +'<td>'+esc(r.created)+'</td><td>'+esc(r.updated)+'</td><td>'+esc(r.wf)+'</td><td class="num">'+r.dur.toFixed(1)+'</td><td class="num">'+fmt(r.card_hours)+'</td><td class="num">'+fmt(r.cpu_hours)+'</td>'
+      +'<td>'+esc(r.created)+'</td><td>'+esc(r.updated)+'</td><td>'+esc(r.wf)+'</td><td class="num">'+fmt(r.dur)+'</td><td class="num">'+fmt(r.runtime)+'</td><td class="num">'+fmt(r.card_hours)+'</td><td class="num">'+fmt(r.cpu_hours)+'</td>'
       +'<td>'+pill(r.conclusion||r.status)+'</td><td><a href="'+esc(r.url)+'" target="_blank">打开 ↗</a></td></tr>'
-      +'<tr class="detail" id="det'+ri+'_'+li+'"><td colspan="11" id="dc'+ri+'_'+li+'"></td></tr>';
+      +'<tr class="detail" id="det'+ri+'_'+li+'"><td colspan="12" id="dc'+ri+'_'+li+'"></td></tr>';
   }});
   document.getElementById('rows'+ri).innerHTML=h;
 }}
