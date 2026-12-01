@@ -1201,13 +1201,14 @@ def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
         for r in runs:
             events[r.get("event") or "unknown"] += 1
 
-        first_attempts = sum(1 for r in runs if r.get("run_attempt") in (None, 1))
-        rerun_attempts = sum(1 for r in runs if r.get("run_attempt") not in (None, 1))
+        first_attempts = sum(1 for r in runs if r.get("run_attempt") == 1)
+        rerun_attempts = sum(1 for r in runs if r.get("run_attempt") is not None and r["run_attempt"] > 1)
+        unknown_attempts = len(runs) - first_attempts - rerun_attempts
 
         rows.append({
             "仓库": repo_name,
             "总 Run 数": len(runs),
-            "首跑/重跑构成": f"{first_attempts}/{rerun_attempts}",
+            "首跑/重跑/未知构成": f"{first_attempts}/{rerun_attempts}/{unknown_attempts}",
             "总 Job 数": total,
             "Run 耗时覆盖": f"{len(wf_durs)}/{len(runs)}",
             "Run 耗时未知": len(runs) - len(wf_durs),
@@ -1563,7 +1564,7 @@ def build_drilldown_data(repos_data: dict, step_map: dict | None = None, min_min
                 "jobs": jobs_json,
             })
     out.sort(key=lambda x: -x["dur"])
-    # 每仓统计：基于 >10min（有效）的样本；avg/p50/p90 与排队均基于有效样本。
+    # E2E 统计基于 >10min 样本；Job 启动前等待独立于 E2E 门槛。
     # 单 run 的排队 = 该 run 内各 job 排队的最大值（与 workflow 排队口径一致）。
     for repo, data in repos_data.items():
         _jobs_by_run = defaultdict(list)
@@ -1573,9 +1574,8 @@ def build_drilldown_data(repos_data: dict, step_map: dict | None = None, min_min
         queues: list[float] = []
         for r in data.get("runs", []):
             d = sec_to_min(r.get("duration_seconds"))
-            if d is None or d <= VALID_MIN:
-                continue
-            valid.append(d)
+            if d is not None and d > VALID_MIN:
+                valid.append(d)
             rq = [_calc_queue_min(j, r) for j in _jobs_by_run.get((r["id"], r.get("run_attempt")), [])]
             rq = [q for q in rq if q is not None]
             if rq:
@@ -1609,9 +1609,10 @@ def build_drilldown_data(repos_data: dict, step_map: dict | None = None, min_min
             "p90": percentile(valid, 0.9),
             "q_p50": percentile(queues, 0.5),
             "q_p90": percentile(queues, 0.9),
-            "pass_rate": safe_div(len(valid) - sum(1 for d in valid if d > min_minutes), len(valid)) if valid else 0,
+            "pass_rate": safe_div(len(valid) - sum(1 for d in valid if d > min_minutes), len(valid)) if valid else None,
             "npu_by_resource": npu_by_resource,
             "valid": len(valid),  # 有效运行数（>10min）
+            "total": len(data.get("runs", [])),
             "over60": sum(1 for d in valid if d > min_minutes),  # > 显示阈值（默认60min）
         }
     return {"from": None, "to": None, "min": min_minutes, "validMin": VALID_MIN, "stats": stats, "runs": out, "all_runs": all_runs}
@@ -1738,10 +1739,10 @@ function renderStats(repo){{
   if(!s)return '';
   const pct=(v)=>(v==null?'-':(v*100).toFixed(0)+'%');
   return '<div class="stats"><table class="stats-table">'
-    +'<thead><tr><th></th><th>总机时</th><th>失败机时</th><th>P50耗时</th><th>P90耗时</th><th>P50排队</th><th>P90排队</th><th>达标率</th></tr></thead>'
+    +'<thead><tr><th></th><th>总机时</th><th>失败机时</th><th>P50耗时</th><th>P90耗时</th><th>P50排队</th><th>P90排队</th><th>达标率（有效/总数）</th></tr></thead>'
     +'<tbody>'
     +'<tr><td class="row-label">NPU</td><td>'+fmt(s.npu_hours)+'</td><td>'+fmt(s.npu_failure_hours)+'</td>'
-    +'<td class="pass-cell" rowspan="2">'+fmt(s.p50)+'</td><td class="pass-cell" rowspan="2">'+fmt(s.p90)+'</td><td class="pass-cell" rowspan="2">'+fmt(s.q_p50)+'</td><td class="pass-cell" rowspan="2">'+fmt(s.q_p90)+'</td><td class="pass-cell" rowspan="2">'+pct(s.pass_rate)+'</td></tr>'
+    +'<td class="pass-cell" rowspan="2">'+fmt(s.p50)+'</td><td class="pass-cell" rowspan="2">'+fmt(s.p90)+'</td><td class="pass-cell" rowspan="2">'+fmt(s.q_p50)+'</td><td class="pass-cell" rowspan="2">'+fmt(s.q_p90)+'</td><td class="pass-cell" rowspan="2">'+pct(s.pass_rate)+' ('+s.valid+'/'+s.total+')</td></tr>'
     +'<tr><td class="row-label">CPU</td><td>'+fmt(s.cpu_hours)+'</td><td>'+fmt(s.cpu_failure_hours)+'</td></tr>'
     +'</tbody></table>'
     +(s.npu_by_resource&&Object.keys(s.npu_by_resource).length?'<div class="model-breakdown">资源卡时: '+Object.entries(s.npu_by_resource).sort((a,b)=>b[1]-a[1]).map(([m,h])=>m+' '+fmt(h)+'卡时').join(' ｜ ')+'</div>':'')

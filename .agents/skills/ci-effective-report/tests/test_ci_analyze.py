@@ -117,6 +117,28 @@ class FetchRunsTests(unittest.TestCase):
         self.assertEqual(coverage["Workflow E2E覆盖"], "1/2")
         self.assertEqual(coverage["Workflow Runtime覆盖"], "2/2")
 
+        import tempfile
+        from unittest.mock import patch
+        from openpyxl import load_workbook
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+            with patch.object(MODULE, "PostgresClient"), patch.object(MODULE, "get_repo_ids", return_value={"o/r": 1}), \
+                 patch.object(MODULE, "fetch_all_for_repo", return_value=data["o/r"]), \
+                 patch.object(MODULE, "fetch_recent_resource_jobs", return_value={}), \
+                 patch.object(sys, "argv", ["ci_analyze.py", "--repo", "o/r", "--from", "2026-10-01", "--to", "2026-10-01", "--skip-steps", "--no-drilldown", "--report-mode", "monthly_summary", "--output", str(output)]):
+                MODULE.main()
+            workbook = load_workbook(output, data_only=True)
+            metrics = {row[0]: row[1] for row in list(workbook["Management Summary"].values)[1:]}
+            self.assertEqual(metrics["Workflow E2E覆盖"], "1/2")
+            self.assertEqual(metrics["Workflow Runtime覆盖"], "2/2")
+            rows = list(workbook["Workflow Raw"].values)
+            raw = [dict(zip(rows[0], row)) for row in rows[1:]]
+            rerun = next(row for row in raw if row["run_attempt"] == 2)
+            self.assertAlmostEqual(rerun["rerun_attempt_runtime_minutes"] * 60, 5358)
+            self.assertIsNone(rerun["run_e2e_minutes"])
+            self.assertFalse(any("speedup" in str(cell).lower() or "delta" in str(cell).lower() for sheet in workbook for row in sheet.values for cell in row if cell is not None))
+            workbook.close()
+
     def test_untrusted_evidence_and_parent_fallback_are_unknown(self):
         rows = []
         for evidence in (None, {"version": 2, "runtime_seconds": 1},
@@ -160,6 +182,15 @@ class ConfigTests(unittest.TestCase):
         runs = {1: _run(1, "Nightly", 60, conclusion="failure")}
         jobs = [_job(10, 1, "setup", 30, started="2026-07-15T10:05:00Z")]
         self.assertEqual(MODULE.collect_workflow_job_queues(jobs, runs, {1}), [5.0])
+
+    def test_drilldown_waits_independent_of_e2e_and_unknown_pass_rate(self):
+        runs = [_run(1, "CI", None), _run(2, "CI", 60)]
+        jobs = [_job(10, 1, "a", 30, started="2026-07-15T10:00:00Z"),
+                _job(20, 2, "b", 30, started="2026-07-15T10:02:00Z")]
+        stats = MODULE.build_drilldown_data({"o/r": {"runs": runs, "jobs": jobs}})["stats"]["o/r"]
+        self.assertEqual(stats["q_p50"], 1)
+        self.assertIsNone(stats["pass_rate"])
+        self.assertEqual(stats["valid"], 0)
 
     def test_shared_rerun_fixture_job_wait_is_not_parent_gap(self):
         fixture = json.loads((MODULE.REPO_ROOT / "tests/fixtures/attempt-timing-40h.json").read_text())
@@ -792,12 +823,14 @@ class RerunTimingTests(unittest.TestCase):
 
     def test_comparison_reports_first_and_rerun_composition(self):
         first = _run(1, "CI", 600)
+        first.update(run_attempt=1)
         rerun = _run(1, "CI", 600)
         rerun.update(run_attempt=2)
-        data = {"o/r": {"runs": [first, rerun], "jobs": [], "steps": [], "pr_metrics": [], "pr_workflows": []}}
+        legacy = _run(2, "CI", None)
+        data = {"o/r": {"runs": [first, rerun, legacy], "jobs": [], "steps": [], "pr_metrics": [], "pr_workflows": []}}
         comparison = {row["仓库"]: row for row in MODULE.analyze_comparison(data)}
-        self.assertEqual(comparison["o/r"]["首跑/重跑构成"], "1/1")
-        self.assertEqual(comparison["o/r"]["总 Run 数"], 2)
+        self.assertEqual(comparison["o/r"]["首跑/重跑/未知构成"], "1/1/1")
+        self.assertEqual(comparison["o/r"]["总 Run 数"], 3)
 
     def test_comparison_emits_no_speedup_claim_when_coverage_or_composition_differs(self):
         covered = _run(1, "CI", 600)
