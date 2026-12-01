@@ -37,7 +37,7 @@ Workflow 样本键为 `(repo, run_id, run_attempt)`，Job 样本再加 `job_id`�
 
 ## 现状与剩余收口
 
-基线为 `feat/rerun-attempt-timing` 的 `b3186ca627`；本文所述实现位于其后的未提交工作树，而非该提交本身。隔离 PostgreSQL 上 schema 已连续应用两次；实际 writer 和 Runs 页面、图表、统计使用同一 fixture 验证：首跑完整保留 `trigger_at`/queue/Runtime/Total/`completed_at`，重跑仅可信 Runtime `5358 s`，脱水重写后合并语义不丢字段，旧 schema 读取返回 `null`。全量 `TZ=UTC npm test`、lint、type-check、仓库校验与报表离线单测在当前工作树均通过（含 MST 基线已知差异）。双轴复审（规范/规格）后的补丁：Workflow/Cost 分组分母改用 `LEFT JOIN workflow_jobs`，无 Jobs 的已观测 attempt 不再从分母消失；Job 分组与 Queue 分组/日序列携带各自有效/分母覆盖并在 UI 展示；报表 Job 启动前等待不再依赖 E2E 门槛、无有效样本的达标率返回未知并附 `有效/总数`；比较表构成改为首跑/重跑/未知三态；两处采集器共享 `jobWithAttemptScope` 归一化。报表 fixture 产物验收覆盖 Excel（含覆盖、重跑行与不画零值），HTML 产物级抽查仍未做。这些是局部验证，不代表所有视图或产物通过验收。
+基线为 `feat/rerun-attempt-timing` 的 `b3186ca627`；本文所述实现位于其后的未提交工作树，而非该提交本身。隔离 PostgreSQL 上 schema 已连续应用两次；实际 writer 和 Runs 页面、图表、统计使用同一 fixture 验证：首跑完整保留 `trigger_at`/queue/Runtime/Total/`completed_at`，重跑仅可信 Runtime `5358 s`，脱水重写后合并语义不丢字段，旧 schema 读取返回 `null`。全量 `TZ=UTC npm test`、lint、type-check、仓库校验与报表离线单测在当前工作树均通过（含 MST 基线已知差异）。双轴复审（规范/规格）后的补丁：Workflow/Cost 分组分母改用 `LEFT JOIN workflow_jobs`，无 Jobs 的已观测 attempt 不再从分母消失；Job 分组与 Queue 分组/日序列携带各自有效/分母覆盖并在 UI 展示，Queue 日 P90 图不再用 `connectNulls` 桥接零覆盖日；报表 Job 启动前等待不再依赖 E2E 或执行时长门槛、无有效样本的达标率返回未知并附 `有效/总数`、比较表 PR CI 均值未知时不再报 0、最长 Job 选样要求有效时长；比较表构成改为首跑/重跑/未知三态；两处采集器共享 `jobWithAttemptScope` 归一化。报表 fixture 产物验收已覆盖 Excel 与 drilldown HTML（含覆盖、未知达标率渲染 `-`、重跑独立 Runtime 与不画零值）。这些是局部验证，不代表所有视图或产物通过验收。
 
 Runs 的日期锚点与实际 trigger 要分开：延续 [ADR-024](024-pr-card-hours-evidence-and-coverage.md) 按 run 创建时间归属的集合审计；Runs 视图用于窗口归属的时间在重跑时取 `run_started_at`，首跑依次取 attempt 创建、父 run 创建或 attempt 开始。它是选窗/展示锚点，不证明触发请求时间，也不能用来补算重跑 trigger 指标。
 
