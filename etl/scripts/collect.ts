@@ -24,7 +24,7 @@ import {
   formatFreshnessReport,
 } from './pg-storage.ts';
 import { readPullRequestsFromPayload } from './github-utils.ts';
-import { fetchAdaptiveJobsForRunAttempt, InvalidJobsResponseError, type GitHubRunJobsResponse } from './github-jobs.ts';
+import { fetchAdaptiveJobsForRunAttempt, InvalidJobsResponseError, jobWithAttemptScope, type GitHubRunJobsResponse } from './github-jobs.ts';
 import type { GitHubApiPayload, PullRequestRef, Step } from '../../src/lib/types.ts';
 import { getRepoNames, parseReposConfig, type RepoConfigEntry, type ReposConfig } from './repos-config.ts';
 import { buildWorkflowAttempts, enrichRunWithWorkflowMetadata } from './workflow-attempts.ts';
@@ -697,9 +697,7 @@ export async function collectRepo(
       const queue = duration(j.created_at, j.started_at);
       const runtime = j.status === 'completed' ? duration(j.started_at, j.completed_at) : undefined;
       const total = j.status === 'completed' ? duration(j.created_at, j.completed_at) : undefined;
-      // The attempt-specific endpoint supplies scope only when the job's own run ID agrees.
-      const githubPayload = j.run_id === scope.runId && j.run_attempt === undefined
-        ? { ...j, run_attempt: scope.runAttempt } : j;
+      const githubPayload = jobWithAttemptScope(j, scope.runId, scope.runAttempt);
       const labels = Array.isArray(j.labels) && j.labels.every((label): label is string => typeof label === 'string') ? j.labels : undefined;
       const steps = Array.isArray(j.steps) ? j.steps.flatMap((rawStep, index) => {
         if (!rawStep || typeof rawStep !== 'object') return [];

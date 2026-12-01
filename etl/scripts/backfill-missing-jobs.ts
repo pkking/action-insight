@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createOctokit, resolveGitHubTokens } from './github';
-import { fetchAdaptiveJobsForRunAttempt, InvalidJobsResponseError } from './github-jobs.ts';
+import { fetchAdaptiveJobsForRunAttempt, InvalidJobsResponseError, jobWithAttemptScope } from './github-jobs.ts';
 
 import { getDatabaseClient } from '../../src/lib/db.ts';
 import { writeWorkflowAttempts } from './pg-storage.ts';
@@ -251,8 +251,7 @@ export async function fetchJobsForRunAttempt(
       runner_group_id: typeof job.runner_group_id === 'number' ? job.runner_group_id : undefined,
       runner_group_name: typeof job.runner_group_name === 'string' ? job.runner_group_name : undefined,
       ...parseRunnerResourceLabels(labels),
-      githubPayload: job.run_id === runId && job.run_attempt === undefined
-        ? { ...job, run_attempt: runAttempt } : job,
+      githubPayload: jobWithAttemptScope(job, runId, runAttempt),
       steps,
     };
   });

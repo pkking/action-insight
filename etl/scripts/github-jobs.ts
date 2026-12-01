@@ -17,6 +17,14 @@ export interface GitHubJobPayload extends Record<string, unknown> {
   runner_group_name?: unknown;
 }
 
+/** The attempt endpoint supplies missing scope only when the job's run ID agrees. */
+export function jobWithAttemptScope<T extends { run_id?: unknown; run_attempt?: unknown }>(
+  job: T, runId: number, runAttempt: number,
+): T {
+  return job.run_id === runId && job.run_attempt === undefined
+    ? { ...job, run_attempt: runAttempt } : job;
+}
+
 export interface GitHubRunJobsResponse {
   jobs: GitHubJobPayload[];
 }
