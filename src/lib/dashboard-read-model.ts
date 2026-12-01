@@ -213,6 +213,8 @@ export type JobTableRow = {
   jobName: string;
   resourceModel: string;
   avgJobTotalDuration?: number;
+  totalDurationSamples?: number;
+  totalDurationEligibleCount?: number;
   executionCount: number; // job instances in the group
   successCount: number;
   failureRate: number;
@@ -240,7 +242,9 @@ export type QueueCardSet = {
 export type QueueSeriesPoint = {
   date: string;
   resourceModel: string;
-  p90: number; // daily P90 queue duration (spec §5.5)
+  queueSamples?: number;
+  queueEligibleCount?: number;
+  p90: number | null; // daily P90 queue duration (spec §5.5)
 };
 
 export type QueueTableRow = {
@@ -250,6 +254,8 @@ export type QueueTableRow = {
   jobName: string;
   resourceModel: string;
   queueP90?: number;
+  queueSamples?: number;
+  queueEligibleCount?: number;
   executionCount: number;
   successRate: number; // success / terminal (0-100)
   latestDate: string;
@@ -1192,9 +1198,9 @@ export async function fetchWorkflowGroupRows(
                     SUM(CASE WHEN j.runtime_seconds >= 0 AND j.resource_count > 0
                              THEN j.runtime_seconds * j.resource_count / 3600.0
                              ELSE 0 END) AS attempt_mh,
-                    COUNT(*) FILTER (WHERE j.runtime_seconds IS NULL OR j.runtime_seconds < 0 OR j.resource_count IS NULL OR j.resource_count <= 0) AS attempt_unknown
+                    COUNT(*) FILTER (WHERE j.run_id IS NOT NULL AND (j.runtime_seconds IS NULL OR j.runtime_seconds < 0 OR j.resource_count IS NULL OR j.resource_count <= 0)) AS attempt_unknown
                FROM tracked t
-               JOIN workflow_jobs j
+               LEFT JOIN workflow_jobs j
                  ON j.run_id = t.run_id AND j.run_attempt = t.run_attempt
               GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
          )
@@ -1273,6 +1279,8 @@ export type JobGroupRow = {
   unknownCostCount: number;
   executionCount: number;
   avgJobTotalDuration: number | null;
+  totalDurationSamples?: number;
+  totalDurationEligibleCount?: number;
   successCount: number;
   terminalCount: number;
   latestDate: string;
@@ -1300,6 +1308,8 @@ export async function fetchJobGroupRows(
                 SUM(${MH_SQL}) AS machine_hours,
                 COUNT(*) FILTER (WHERE ${UNKNOWN_COST_SQL}) AS unknown_cost_count,
                 AVG(${timingEvidenceSql('wj', 'total_duration_seconds')}) AS avg_total_duration,
+                COUNT(${timingEvidenceSql('wj', 'total_duration_seconds')}) AS total_duration_samples,
+                COUNT(*) AS total_duration_eligible_count,
                 COUNT(*) FILTER (WHERE ${TERMINAL_SQL}) AS terminal_count,
                 COUNT(*) FILTER (WHERE wj.conclusion = 'success') AS success_count,
                 MAX(r.date) AS latest_date
@@ -1325,6 +1335,8 @@ export async function fetchJobGroupRows(
       executionCount: Number(row.execution_count),
       avgJobTotalDuration:
         row.avg_total_duration == null ? null : Number(row.avg_total_duration),
+      totalDurationSamples: Number(row.total_duration_samples),
+      totalDurationEligibleCount: Number(row.total_duration_eligible_count),
       successCount: Number(row.success_count),
       terminalCount: Number(row.terminal_count),
       latestDate: String(row.latest_date),
@@ -1453,6 +1465,8 @@ export type QueueGroupRow = {
   resourceModel: string;
   executionCount: number;
   queueP90: number | null;
+  queueSamples?: number;
+  queueEligibleCount?: number;
   successCount: number;
   terminalCount: number;
   latestDate: string;
@@ -1479,6 +1493,8 @@ export async function fetchQueueGroupRows(
                 COALESCE(wj.resource_model, 'unknown') AS resource_model,
                 COUNT(*) AS execution_count,
                 percentile_disc(0.9) WITHIN GROUP (ORDER BY ${timingEvidenceSql('wj', 'queue_duration_seconds')}) AS queue_p90,
+                COUNT(${timingEvidenceSql('wj', 'queue_duration_seconds')}) AS queue_samples,
+                COUNT(*) AS queue_eligible_count,
                 COUNT(*) FILTER (WHERE ${TERMINAL_SQL}) AS terminal_count,
                 COUNT(*) FILTER (WHERE wj.conclusion = 'success') AS success_count,
                 MAX(r.date) AS latest_date
@@ -1501,6 +1517,8 @@ export async function fetchQueueGroupRows(
       resourceModel: String(row.resource_model),
       executionCount: Number(row.execution_count),
       queueP90: row.queue_p90 == null ? null : Number(row.queue_p90),
+      queueSamples: Number(row.queue_samples),
+      queueEligibleCount: Number(row.queue_eligible_count),
       successCount: Number(row.success_count),
       terminalCount: Number(row.terminal_count),
       latestDate: String(row.latest_date),
@@ -1562,7 +1580,7 @@ export async function fetchQueuePopulationStats(
   }
 }
 
-export type QueueDailyPoint = { date: string; resourceModel: string; p90: number };
+export type QueueDailyPoint = { date: string; resourceModel: string; p90: number | null; queueSamples?: number; queueEligibleCount?: number };
 
 /** Daily P90 queue per resource model; optional model filter (series only). */
 export async function fetchQueueDailyP90(
@@ -1581,9 +1599,9 @@ export async function fetchQueueDailyP90(
     if (resourceModel) params.push(resourceModel);
     const { rows } = await client.query(
       `SELECT r.date, wj.resource_model,
-              percentile_disc(0.9) WITHIN GROUP (ORDER BY ${timingEvidenceSql('wj', 'queue_duration_seconds')}) AS p90
+              percentile_disc(0.9) WITHIN GROUP (ORDER BY ${timingEvidenceSql('wj', 'queue_duration_seconds')}) AS p90,
+              COUNT(${timingEvidenceSql('wj', 'queue_duration_seconds')}) AS queue_samples, COUNT(*) AS queue_eligible_count
            ${trackedWindowFrom(repoRows.length)}
-             AND ${timingEvidenceSql('wj', 'queue_duration_seconds')} IS NOT NULL
              AND wj.resource_model IS NOT NULL${modelClause}
            GROUP BY 1, 2`,
       params,
@@ -1591,7 +1609,9 @@ export async function fetchQueueDailyP90(
     return rows.map((row) => ({
       date: String(row.date),
       resourceModel: String(row.resource_model),
-      p90: Number(row.p90),
+      p90: row.p90 == null ? null : Number(row.p90),
+      queueSamples: Number(row.queue_samples),
+      queueEligibleCount: Number(row.queue_eligible_count),
     }));
   } finally {
     client.release();
@@ -1925,6 +1945,8 @@ export function buildJobDashboardResult(
     workflowRef: g.workflowRef,
     jobName: g.jobName,
     resourceModel: g.resourceModel,
+    totalDurationSamples: g.totalDurationSamples,
+    totalDurationEligibleCount: g.totalDurationEligibleCount,
     avgJobTotalDuration:
       g.avgJobTotalDuration == null ? undefined : g.avgJobTotalDuration,
     executionCount: g.executionCount,
@@ -2088,6 +2110,8 @@ export function buildQueueDashboardResult(
     date: p.date,
     resourceModel: p.resourceModel,
     p90: p.p90,
+    queueSamples: p.queueSamples,
+    queueEligibleCount: p.queueEligibleCount,
   }));
   series.sort((a, b) => b.date.localeCompare(a.date));
   const boundedSeries = series.slice(0, query.observationLimit);
@@ -2105,6 +2129,8 @@ export function buildQueueDashboardResult(
     workflowRef: g.workflowRef,
     jobName: g.jobName,
     resourceModel: g.resourceModel,
+    queueSamples: g.queueSamples,
+    queueEligibleCount: g.queueEligibleCount,
     queueP90: g.queueP90 == null ? undefined : g.queueP90,
     executionCount: g.executionCount,
     successRate:

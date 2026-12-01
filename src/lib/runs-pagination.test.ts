@@ -148,7 +148,7 @@ describe('Runs SQL pagination', () => {
     expectEvidence(queries.find((query) => query.includes('WITH tracked AS'))!, 'wa', 'total_duration_seconds');
     const jobDrilldown = queries.find((query) => query.includes('wj.job_id,') && query.includes('AS queue_duration_seconds'))!;
     for (const metric of ['queue_duration_seconds', 'runtime_seconds', 'total_duration_seconds']) expectEvidence(jobDrilldown, 'wj', metric);
-    for (const marker of ['AS avg_total_duration', 'AS p50_total_duration', 'AS queue_p90', 'AS sample_count', 'AS p90\n']) {
+    for (const marker of ['AS avg_total_duration', 'AS p50_total_duration', 'AS queue_p90', 'AS sample_count', 'AS p90,']) {
       const query = queries.find((text) => text.includes(marker) && text.includes("to_jsonb(wj)->'timing_evidence'"));
       expect(query).toBeDefined();
       expectEvidence(query!, 'wj', marker.includes('total_duration') ? 'total_duration_seconds' : 'queue_duration_seconds');

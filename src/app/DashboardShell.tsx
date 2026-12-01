@@ -1421,7 +1421,7 @@ function JobBody({
                         <td className="px-4 py-3 font-medium" title={row.workflowRef || undefined}>{row.workflowFile || '—'}</td>
                         <td className="px-4 py-3 font-medium">{isOpen ? <ChevronDown className="mr-1 inline h-3.5 w-3.5" /> : <ChevronRight className="mr-1 inline h-3.5 w-3.5" />}{row.jobName || '—'}</td>
                         <td className="px-4 py-3 text-xs">{row.resourceModel || '—'}</td>
-                        <td className="px-4 py-3 font-mono text-xs">{fmtSeconds(row.avgJobTotalDuration)}</td>
+                        <td className="px-4 py-3 font-mono text-xs">{fmtSeconds(row.avgJobTotalDuration)}<div>{coverage(row.totalDurationSamples, row.totalDurationEligibleCount, "Valid total duration samples", "jobs")}</div></td>
                         <td className="px-4 py-3 font-mono text-xs">{row.executionCount}</td>
                         <td className="px-4 py-3 font-mono text-xs text-emerald-600 dark:text-emerald-400">{row.successCount}</td>
                         <td className="px-4 py-3 font-mono text-xs">{Math.round(row.failureRate)}%</td>
@@ -1565,7 +1565,7 @@ function QueueBody({
     const byDate = new Map<string, Record<string, number>>();
     for (const p of result.series) {
       const row = byDate.get(p.date) ?? {};
-      row[p.resourceModel] = p.p90;
+      if (p.p90 != null) row[p.resourceModel] = p.p90;
       byDate.set(p.date, row);
     }
     return [...byDate.entries()]
@@ -1652,6 +1652,7 @@ function QueueBody({
             {result.displayedObservationCount} group(s){result.truncated ? ' (truncated)' : ''}.
           </p>
         </div>
+        <div className="px-4 text-xs text-neutral-500 dark:text-neutral-400">{result.series.map((p) => <div key={`${p.date}-${p.resourceModel}`}>{p.date} · {p.resourceModel}: {coverage(p.queueSamples, p.queueEligibleCount, "Valid queue samples", "jobs")}</div>)}</div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="bg-neutral-50 text-neutral-500 dark:bg-neutral-950 dark:text-neutral-400">
@@ -1679,7 +1680,7 @@ function QueueBody({
                     <td className="px-4 py-3 font-medium" title={row.workflowRef || undefined}>{row.workflowFile || '—'}</td>
                     <td className="px-4 py-3 font-medium">{row.jobName || '—'}</td>
                     <td className="px-4 py-3 text-xs">{row.resourceModel || '—'}</td>
-                    <td className="px-4 py-3 font-mono text-xs">{fmtSeconds(row.queueP90)}</td>
+                    <td className="px-4 py-3 font-mono text-xs">{fmtSeconds(row.queueP90)}<div>{coverage(row.queueSamples, row.queueEligibleCount, "Valid queue samples", "jobs")}</div></td>
                     <td className="px-4 py-3 font-mono text-xs">{row.executionCount}</td>
                     <td className="px-4 py-3 font-mono text-xs">{Math.round(row.successRate)}%</td>
                   </tr>

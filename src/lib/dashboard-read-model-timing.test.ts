@@ -7,7 +7,7 @@ vi.mock('./db', () => ({
   getDatabaseClient: async () => ({ query: sql, release: vi.fn() }),
 }));
 
-import { buildJobCards, buildQueueCards, fetchJobPopulationStats, fetchQueuePopulationStats, fetchWorkflowGroupRows } from './dashboard-read-model';
+import { buildJobCards, buildQueueCards, fetchJobGroupRows, fetchJobPopulationStats, fetchQueueDailyP90, fetchQueueGroupRows, fetchQueuePopulationStats, fetchWorkflowGroupRows } from './dashboard-read-model';
 
 const repos = [{ id: 1, key: 'o/r' }];
 const start = '2026-01-01';
@@ -27,6 +27,49 @@ describe('timing coverage aggregation', () => {
     expect(text).toContain('COUNT(*) AS total_duration_eligible_count');
     expect(text).toContain('FROM per_group_attempt');
     expect(text).not.toMatch(/LIMIT|OFFSET/);
+  });
+
+  it('keeps jobless attempts in the workflow group denominator', async () => {
+    sql.mockImplementation(async (text: string) => text.includes('WITH tracked AS') ? {
+      rows: [{ repo_id: 1, resource_model: 'unknown', machine_hours: '0', unknown_cost_count: '0', attempt_count: '2', success_count: '1', terminal_count: '2', avg_total_duration: null, total_duration_samples: '1', total_duration_eligible_count: '2', latest_date: start }],
+    } : { rows: [] });
+    const [group] = await fetchWorkflowGroupRows(repos, start, end);
+    expect(group).toMatchObject({ totalDurationSamples: 1, totalDurationEligibleCount: 2 });
+    const text = sql.mock.calls.find(([query]) => query.includes('WITH tracked AS'))![0] as string;
+    expect(text).toContain('LEFT JOIN workflow_jobs');
+    expect(text).not.toMatch(/(?<!LEFT )JOIN workflow_jobs/);
+    // The eligible population is every tracked attempt, not only ones with jobs.
+    expect(text).toContain('COUNT(*) AS total_duration_eligible_count');
+    expect(text).toContain('FROM per_group_attempt');
+  });
+
+  it('maps job group coverage counts alongside averages', async () => {
+    sql.mockImplementation(async (text: string) => text.includes('FROM workflow_jobs wj') ? {
+      rows: [{ repo_id: 1, workflow_file: 'ci.yml', workflow_ref: 'main', job_name: 'test', resource_model: 'cpu', execution_count: '6', avg_total_duration: '100', total_duration_samples: '2', total_duration_eligible_count: '6', machine_hours: '1', unknown_cost_count: '0', success_count: '5', terminal_count: '6', latest_date: start }],
+    } : { rows: [] });
+    const [group] = await fetchJobGroupRows(repos, start, end);
+    expect(group).toMatchObject({ totalDurationSamples: 2, totalDurationEligibleCount: 6, avgJobTotalDuration: 100 });
+    const text = sql.mock.calls.map(([q]) => q).find((q) => typeof q === 'string' && q.includes('FROM workflow_jobs wj')) as string;
+    expect(text).toContain('AS total_duration_samples');
+    expect(text).toContain('COUNT(*) AS total_duration_eligible_count');
+  });
+
+  it('maps queue group and daily coverage with unknown P90 kept out of series values', async () => {
+    sql.mockImplementation(async (text: string) => text.includes('percentile_disc(0.9)') ? {
+      rows: [{ repo_id: 1, workflow_file: 'ci.yml', workflow_ref: 'main', job_name: 'test', resource_model: 'cpu', execution_count: '4', queue_p90: '20', queue_samples: '3', queue_eligible_count: '4', success_count: '4', terminal_count: '4', latest_date: start }],
+    } : { rows: [] });
+    const [group] = await fetchQueueGroupRows(repos, start, end);
+    expect(group).toMatchObject({ queueSamples: 3, queueEligibleCount: 4, queueP90: 20 });
+
+    sql.mockReset();
+    sql.mockImplementation(async (text: string) => text.includes('percentile_disc(0.9)') ? {
+      rows: [{ date: start, resource_model: 'cpu', p90: null, queue_samples: '0', queue_eligible_count: '2' }],
+    } : { rows: [] });
+    const [point] = await fetchQueueDailyP90(repos, start, end);
+    expect(point).toMatchObject({ date: start, resourceModel: 'cpu', p90: null, queueSamples: 0, queueEligibleCount: 2 });
+    const daily = sql.mock.calls.map(([q]) => q).find((q) => typeof q === 'string' && q.includes('percentile_disc(0.9)')) as string;
+    expect(daily).toContain('AS queue_samples');
+    expect(daily).not.toMatch(/queue_duration_seconds'\) IS NOT NULL/);
   });
 
   it('maps job and queue population counts independently of timing values', async () => {
