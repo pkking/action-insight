@@ -451,7 +451,7 @@ export async function fetchPrMergeCiStatus(
     const { rows } = await client.query(
       `WITH pr_attempt_jobs AS (
            SELECT pm.id AS pr_metric_id, r.repo_id, r.workflow_file,
-                  wa.run_id, wa.run_attempt, wa.conclusion, wa.created_at,
+                  wa.run_id, wa.run_attempt, wa.conclusion, timing.effective_start_at,
                   wj.resource_model, wj.labels_json, wj.job_id
              FROM pr_metrics pm
              JOIN pr_workflow_attempts pwa ON pwa.pr_metric_id = pm.id
@@ -460,11 +460,13 @@ export async function fetchPrMergeCiStatus(
              JOIN runs r ON r.id = wa.run_id
              LEFT JOIN workflow_jobs wj
                ON wj.run_id = wa.run_id AND wj.run_attempt = wa.run_attempt
+             CROSS JOIN LATERAL (SELECT CASE WHEN wa.run_attempt = 1 AND NULLIF(wa.run_started_at, '') IS NULL
+               THEN ${validZonedTimestampSql('wa.created_at')} ELSE ${validZonedTimestampSql('wa.run_started_at')} END AS effective_start_at) timing
             WHERE pm.repo_id IN (${placeholders})
               AND pm.merged_at IS NOT NULL
               AND pm.merged_at >= $${repoRows.length + 1}
               AND pm.merged_at < $${repoRows.length + 2}
-              AND wa.created_at <= pm.merged_at
+              AND timing.effective_start_at <= ${validZonedTimestampSql('pm.merged_at')}
        ), classified AS (
            SELECT pr_metric_id, repo_id, workflow_file,
                   BOOL_OR(
@@ -488,7 +490,7 @@ export async function fetchPrMergeCiStatus(
               AND c.workflow_file = paj.workflow_file
               AND c.pr_metric_id = paj.pr_metric_id
             WHERE c.cls IS NOT NULL
-            ORDER BY paj.pr_metric_id, c.cls, paj.created_at DESC, paj.run_id DESC, paj.run_attempt DESC
+            ORDER BY paj.pr_metric_id, c.cls, paj.effective_start_at DESC, paj.run_id DESC, paj.run_attempt DESC
        )
        SELECT pr_metric_id,
               MAX(conclusion) FILTER (WHERE cls = 'npu') AS npu_conclusion,
@@ -2229,11 +2231,11 @@ export type RunsDashboardResult = DashboardResult<
 
 // Timestamp columns are TEXT. Require an explicit offset and validate before casting;
 // never use the parent run's trigger time to place a rerun.
+const validZonedTimestampSql = (column: string) => `CASE WHEN ${column} ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$' AND pg_input_is_valid(${column}, 'timestamptz') THEN ${column}::timestamptz END`;
 function runsPopulation(repoCount: number): string {
-  const valid = (column: string) => `CASE WHEN ${column} ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$' AND pg_input_is_valid(${column}, 'timestamptz') THEN ${column}::timestamptz END`;
   return `FROM workflow_attempts wa JOIN runs r ON r.id = wa.run_id
-    CROSS JOIN LATERAL (SELECT CASE WHEN wa.run_attempt > 1 THEN ${valid('wa.run_started_at')}
-      ELSE COALESCE(${valid('wa.created_at')}, ${valid('r.created_at')}, ${valid('wa.run_started_at')}) END AS window_at) timing
+    CROSS JOIN LATERAL (SELECT CASE WHEN wa.run_attempt > 1 THEN ${validZonedTimestampSql('wa.run_started_at')}
+      ELSE COALESCE(${validZonedTimestampSql('wa.created_at')}, ${validZonedTimestampSql('r.created_at')}, ${validZonedTimestampSql('wa.run_started_at')}) END AS window_at) timing
     WHERE r.repo_id IN (${pgPlaceholders(repoCount)}) AND wa.tracked = 1
       AND timing.window_at >= ($${repoCount + 1}::date::timestamp AT TIME ZONE 'UTC')
       AND timing.window_at < (($${repoCount + 2}::date + 1)::timestamp AT TIME ZONE 'UTC')`;
