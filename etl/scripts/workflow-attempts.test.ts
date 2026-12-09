@@ -120,10 +120,16 @@ describe('timing evidence', () => {
       runtime_seconds: 540, total_duration_seconds: 600, completion_source: 'github_job.completed_at', completed_at: '2026-07-03T00:10:30Z' });
   });
 
-  it('does not treat updated_at or mismatched run identity as completion evidence', () => {
+  it('uses updated_at as a labelled completion proxy only for a bound completed attempt', () => {
+    const [proxied] = buildWorkflowAttempts([run({ githubPayload: { id: 100, run_attempt: 1, status: 'completed', updated_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' } })], config, repoConfig);
+    expect(proxied.timing_evidence).toMatchObject({ completion_source: 'github_run.updated_at_proxy', completed_at: '2026-07-03T00:11:00Z', runtime_seconds: 600 });
+    expect(proxied.timing_evidence?.queue_duration_seconds).toBeUndefined();
+    const [explicitWins] = buildWorkflowAttempts([run({ githubPayload: { id: 100, run_attempt: 1, status: 'completed', completed_at: '2026-07-03T00:10:00Z', updated_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' } })], config, repoConfig);
+    expect(explicitWins.timing_evidence).toMatchObject({ completion_source: 'github_run.completed_at', runtime_seconds: 540 });
+    const [inProgress] = buildWorkflowAttempts([run({ status: 'in_progress', githubPayload: { id: 100, run_attempt: 1, status: 'in_progress', updated_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' } })], config, repoConfig);
+    expect(inProgress.timing_evidence).toBeUndefined();
     for (const payload of [
-      { id: 100, run_attempt: 1, status: 'completed', updated_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' },
-      { id: 101, run_attempt: 1, status: 'completed', completed_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' },
+      { id: 101, run_attempt: 1, status: 'completed', updated_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' },
       { id: 100, status: 'completed', completed_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' },
       { id: 100, run_attempt: 2, status: 'completed', completed_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' },
       { id: 100, run_attempt: 1, status: 'in_progress', completed_at: '2026-07-03T00:11:00Z', run_started_at: '2026-07-03T00:01:00Z' },

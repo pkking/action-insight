@@ -60,6 +60,17 @@ export async function writeWorkflowAttemptsToClient(
       AND workflow_attempts.queue_duration_seconds IS NOT NULL
       AND (excluded.timing_evidence IS NULL OR excluded.timing_evidence->'version' = '1'::jsonb)
       AND excluded.timing_evidence->'queue_duration_seconds' IS NULL`;
+    // ADR-043/038: any attempt (reruns included) rewritten without re-fetching
+    // jobs, with unchanged identity and endpoints, keeps verified v1 evidence.
+    // Fresh fields win; absent fresh fields keep the prior verified value.
+    const unchangedNoRefetch = `excluded.jobs_fetched_at IS NULL
+      AND (excluded.timing_evidence IS NULL OR excluded.timing_evidence->'version' = '1'::jsonb)
+      AND excluded.created_at IS NOT DISTINCT FROM workflow_attempts.created_at
+      AND excluded.run_started_at IS NOT DISTINCT FROM workflow_attempts.run_started_at
+      AND workflow_attempts.timing_evidence->'version' = '1'::jsonb`;
+    // A rerun's trigger-based queue is never carried forward (its trigger is unknown).
+    const mergeEvidence = `(COALESCE(workflow_attempts.timing_evidence, '{}'::jsonb) || COALESCE(excluded.timing_evidence, '{}'::jsonb))
+      - CASE WHEN excluded.run_attempt > 1 THEN 'queue_duration_seconds' ELSE NULL END`;
     for (const batch of chunkArray(attempts, WORKFLOW_ATTEMPT_UPSERT_BATCH_SIZE)) {
       for (const attempt of batch) {
         // Without the evidence column no stored queue can be verified. With it,
@@ -84,8 +95,9 @@ export async function writeWorkflowAttemptsToClient(
                 steps_collected_at=COALESCE(excluded.steps_collected_at, workflow_attempts.steps_collected_at),
                 step_policy_hash=excluded.step_policy_hash${hasAttemptEvidence ? `,
                 timing_evidence=CASE WHEN ${preserveQueue} THEN jsonb_set(
-                  workflow_attempts.timing_evidence || COALESCE(excluded.timing_evidence, '{}'::jsonb),
+                  ${mergeEvidence},
                   '{queue_duration_seconds}', workflow_attempts.timing_evidence->'queue_duration_seconds', true)
+                  WHEN ${unchangedNoRefetch} THEN ${mergeEvidence}
                   ELSE excluded.timing_evidence END` : ''}`),
           [
             attempt.run_id, attempt.run_attempt, attempt.status, attempt.conclusion,
