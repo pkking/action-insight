@@ -78,11 +78,12 @@ function mapAttemptRunRow(row: Record<string, unknown>): Run {
   const triggerAt = Number(row.run_attempt) === 1 && evidenceTrigger && storedTrigger
     && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(evidenceTrigger)
     && Date.parse(evidenceTrigger) === Date.parse(storedTrigger) ? evidenceTrigger : undefined;
-  // The source marker alone does not bind wa.completed_at: the current ETL
-  // writes run.updated_at there, which can differ from raw completed_at.
   const evidenceCompletion = validTimestamp(evidence?.completed_at);
   const storedCompletion = validTimestamp(row.completed_at);
-  const completedAt = evidence?.completion_source === 'github_run.completed_at' &&
+  const source = evidence?.completion_source;
+  const completionSource = source === 'github_run.completed_at' || source === 'github_run.updated_at_proxy'
+    ? source : undefined;
+  const completedAt = row.attempt_status === 'completed' && completionSource &&
     evidenceCompletion && storedCompletion && Date.parse(evidenceCompletion) === Date.parse(storedCompletion)
     ? storedCompletion : undefined;
   return {
@@ -92,7 +93,7 @@ function mapAttemptRunRow(row: Record<string, unknown>): Run {
     conclusion: (row.attempt_conclusion as string) || (row.conclusion as string) || '',
     // CI cycles group by the parent push creation, not the attempt trigger.
     created_at: row.created_at as string,
-    attemptTiming: { triggerAt, completedAt, runtimeSeconds: runtime },
+    attemptTiming: { triggerAt, completedAt, completionSource: completedAt ? completionSource : undefined, runtimeSeconds: runtime },
     run_started_at: row.run_started_at as string | undefined,
     updated_at: (row.completed_at as string) || (row.attempt_updated_at as string) || '',
     parentCreatedAt: row.created_at as string,

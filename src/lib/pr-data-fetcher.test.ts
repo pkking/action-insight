@@ -59,7 +59,7 @@ describe('pr-data-fetcher', () => {
       if (sql.includes('FROM pr_metrics')) return { rows: [{ id: 1, pr_number: 42, created_at: '2024-01-01T00:00:00Z' }] };
       if (sql.includes('FROM pr_workflow_attempts')) return { rows: [{ run_id: 10, run_attempt: attempt }] };
       if (sql.includes('FROM workflow_attempts wa')) return { rows: [{
-        id: 10, run_attempt: attempt, head_sha: 'abc', status: 'completed', conclusion: 'success',
+        id: 10, run_attempt: attempt, head_sha: 'abc', status: 'completed', attempt_status: 'completed', conclusion: 'success',
         created_at: '2024-01-02T00:00:00Z', attempt_created_at: created,
         completed_at: completion, timing_evidence: evidence,
       }] };
@@ -71,7 +71,7 @@ describe('pr-data-fetcher', () => {
       const { groupRunsIntoCycles } = await import('./ci-cycles');
       const run = (await fetchPullRequestDetail('foo', 'bar', 42)).pr.workflows[0];
       expect(run.created_at).toBe('2024-01-02T00:00:00Z');
-      expect(run.attemptTiming).toEqual({ triggerAt: trigger, completedAt: end, runtimeSeconds: runtime });
+      expect(run.attemptTiming).toEqual({ triggerAt: trigger, completedAt: end, completionSource: end ? 'github_run.completed_at' : undefined, runtimeSeconds: runtime });
       const cycles = groupRunsIntoCycles([run, { ...run, runAttempt: 2, conclusion: 'failure', updated_at: '2024-01-03T16:00:00Z', attemptTiming: { runtimeSeconds: 5358 } }]);
       expect(cycles).toHaveLength(1);
       expect(cycles[0].runs).toHaveLength(2);
