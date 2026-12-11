@@ -35,6 +35,7 @@ function evaluateAssignment(
   expr: string,
   excluded: Row,
   existing: Row | undefined,
+  sql: string = expr,
 ): unknown {
   const e = expr.trim();
   if (e.startsWith('CASE WHEN excluded.run_attempt > 1 THEN NULL WHEN')) {
@@ -42,19 +43,25 @@ function evaluateAssignment(
     return shouldPreserveQueue(e, excluded, existing) ? existing?.queue_duration_seconds : excluded.queue_duration_seconds;
   }
   if (e.startsWith('CASE WHEN excluded.run_attempt = 1')) {
-    if (!shouldPreserveQueue(e, excluded, existing)) return excluded.timing_evidence;
-    // Mirrors `workflow_attempts.timing_evidence || COALESCE(excluded.timing_evidence, '{}')`
-    // followed by restoring the verified queue value.
-    const prior = (existing?.timing_evidence ?? { version: 1 }) as Row;
-    const incoming = (excluded.timing_evidence ?? {}) as Row;
-    return { ...prior, ...incoming, queue_duration_seconds: prior.queue_duration_seconds };
+    for (const clause of ['excluded.jobs_fetched_at IS NULL', 'excluded.run_started_at IS NOT DISTINCT FROM workflow_attempts.run_started_at']) expect(sql).toContain(clause);
+    const unchangedNoRefetch = excluded.jobs_fetched_at == null &&
+      (excluded.timing_evidence == null || (excluded.timing_evidence as Row).version === 1) &&
+      excluded.created_at === existing?.created_at &&
+      excluded.run_started_at === existing?.run_started_at && (existing?.timing_evidence as Row | null)?.version === 1;
+    const merged = { ...((existing?.timing_evidence ?? {}) as Row), ...((excluded.timing_evidence ?? {}) as Row) };
+    if (Number(excluded.run_attempt) > 1) delete merged.queue_duration_seconds;
+    if (shouldPreserveQueue(e, excluded, existing)) {
+      return { ...merged, queue_duration_seconds: (existing?.timing_evidence as Row).queue_duration_seconds };
+    }
+    // Mirrors `CASE WHEN unchangedNoRefetch THEN old || new`.
+    return unchangedNoRefetch ? merged : excluded.timing_evidence;
   }
   const attemptCase = e.match(/^CASE WHEN excluded\.run_attempt > 1 THEN NULL ELSE (.*) END$/is);
-  if (attemptCase) return Number(excluded.run_attempt) > 1 ? null : evaluateAssignment(attemptCase[1], excluded, existing);
+  if (attemptCase) return Number(excluded.run_attempt) > 1 ? null : evaluateAssignment(attemptCase[1], excluded, existing, sql);
   const coalesce = e.match(/^COALESCE\((.*)\)$/is);
   if (coalesce) {
     for (const arg of splitTopLevel(coalesce[1])) {
-      const value = evaluateAssignment(arg, excluded, existing);
+      const value = evaluateAssignment(arg, excluded, existing, sql);
       if (value !== null && value !== undefined) return value;
     }
     return null;
@@ -113,7 +120,7 @@ function applyAttemptUpsert(
   }
   const original = { ...existing };
   for (const { target, expr } of assignments) {
-    existing[target] = evaluateAssignment(expr, row, original);
+    existing[target] = evaluateAssignment(expr, row, original, sql);
   }
 }
 
@@ -259,6 +266,21 @@ describe('timing evidence writes', () => {
     await writeWorkflowAttemptsToClient(client, [withEvidence({ queue_duration_seconds: null, jobs_fetched_at: null }, { version: 1, runtime_seconds: 43000 })]);
     expect(store.get('100:1')?.timing_evidence).toEqual({ ...full, runtime_seconds: 43000 });
     expect(store.get('100:1')?.queue_duration_seconds).toBe(60);
+  });
+
+  it('preserves verified rerun runtime on an unchanged no-refetch rewrite', async () => {
+    const store = new Map<string, Row>();
+    const client = createFakeClient(store, true);
+    const evidence = {
+      version: 1,
+      runtime_seconds: 480,
+      completed_at: '2026-09-21T00:10:00Z',
+      completion_source: 'github_run.completed_at',
+    };
+    await writeWorkflowAttemptsToClient(client, [withEvidence({ run_attempt: 2, queue_duration_seconds: null }, evidence)]);
+    await writeWorkflowAttemptsToClient(client, [withEvidence({ run_attempt: 2, queue_duration_seconds: null, jobs_fetched_at: null }, null)]);
+    expect(store.get('100:2')?.timing_evidence).toEqual(evidence);
+    expect(store.get('100:2')?.jobs_fetched_at).toBe('2026-09-21T00:11:00Z');
   });
 
   it.each([

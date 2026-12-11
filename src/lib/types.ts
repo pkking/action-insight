@@ -56,6 +56,7 @@ export interface Run {
   attemptTiming?: {
     triggerAt?: string;
     completedAt?: string;
+    completionSource?: 'github_run.completed_at' | 'github_run.updated_at_proxy';
     runtimeSeconds?: number;
   };
   html_url: string;
