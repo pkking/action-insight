@@ -156,7 +156,7 @@ def _workflow_file_clause(files: list[str] | None) -> str:
     def esc(p: str) -> str:
         return p.replace("'", "''")
     clauses = " OR ".join(
-        f"workflow_file = '{esc(p)}' OR workflow_path LIKE '%/{esc(p)}'"
+        f"r.workflow_file = '{esc(p)}' OR r.workflow_path LIKE '%/{esc(p)}'"
         f" OR id IN (SELECT run_id FROM workflow_attempts WHERE workflow_file = '{esc(p)}')"
         for p in files
     )
@@ -839,6 +839,36 @@ def _infer_resource_type(job_name: str) -> str:
     return "其他"
 
 
+# Evidence-backed Job runtimes below this threshold are orchestration.
+EXECUTION_JOB_MIN_SECONDS = 60
+
+
+def is_execution_job(job):
+    duration = job.get("duration_seconds")  # populated only from validated v1 evidence
+    return isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= EXECUTION_JOB_MIN_SECONDS
+
+
+def classify_execution(runs, jobs):
+    """Classify observed attempts without removing unknowns from denominators."""
+    keys = {(r["id"], r.get("run_attempt")) for r in runs}
+    execution_jobs = [j for j in jobs if (j["run_id"], j.get("run_attempt")) in keys and is_execution_job(j)]
+    job_keys = {(j["run_id"], j.get("run_attempt")) for j in jobs} & keys
+    execution_keys = {(j["run_id"], j.get("run_attempt")) for j in execution_jobs}
+    execution_runs = [r for r in runs if (r["id"], r.get("run_attempt")) in execution_keys]
+    return execution_jobs, execution_runs, job_keys
+
+
+def is_orchestration_workflow(execution_runs, job_keys):
+    """编排型：有 Job 的 attempt 中，执行 Attempt（含 ≥1 个执行 Job）占比 < 50%。
+
+    分母只含观测到 Job 的 attempt；无 Job 的 attempt（被路径过滤跳过、取消）不属于编排判定，
+    否则正常项目会因大量空运行被误标。无 Job attempt 时返回 None。
+    """
+    if not job_keys:
+        return None
+    return len(execution_runs) * 2 < len(job_keys)
+
+
 def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
     # Fix 1.1: 拆分 run-level 和 job-level 聚合，避免运行次数/E2E 被 job 数量污染
     run_map = {(r["id"], r.get("run_attempt")): r for r in runs}
@@ -846,6 +876,10 @@ def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
         "durations": [], "runtimes": [], "total": 0, "below_threshold": 0, "unknown": 0,
         "queues": [], "events": defaultdict(int), "created_ats": []
     })
+
+    selected_runs = [r for r in runs if not success_only or r.get("conclusion") == "success"]
+    _, execution_runs, job_keys = classify_execution(selected_runs, jobs)
+    execution_keys = {(r["id"], r.get("run_attempt")) for r in execution_runs}
 
     # 1. Run-level: duration、event、created_at
     for run in runs:
@@ -855,6 +889,8 @@ def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
         wf = run["name"]
         group = wf_groups[wf]
         group["total"] += 1
+        group["execution"] = group.get("execution", 0) + ((run["id"], run.get("run_attempt")) in execution_keys)
+        group["with_jobs"] = group.get("with_jobs", 0) + ((run["id"], run.get("run_attempt")) in job_keys)
         runtime = sec_to_min(run.get("attempt_runtime_seconds"))
         if runtime is not None:
             group["runtimes"].append(runtime)
@@ -905,6 +941,8 @@ def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
             "工作流": wf,
             "触发类型": dominant,
             "运行次数": data["total"],
+            "编排型Workflow(是/否)": "是" if data.get("execution", 0) * 2 < data.get("with_jobs", data["total"]) else "否",
+            "执行Attempt覆盖": f"{data.get('execution', 0)}/{data['total']}",
             "E2E覆盖": f"{len(durs)}/{data['total']}",
             "Runtime覆盖": f"{len(data['runtimes'])}/{data['total']}",
             "E2E未达门槛": data["below_threshold"],
@@ -1204,11 +1242,32 @@ def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
         first_attempts = sum(1 for r in runs if r.get("run_attempt") == 1)
         rerun_attempts = sum(1 for r in runs if r.get("run_attempt") is not None and r["run_attempt"] > 1)
         unknown_attempts = len(runs) - first_attempts - rerun_attempts
+        # ADR-043：Runtime=0 且无 Job 的 attempt 是真实的"空运行"（如被路径过滤跳过的
+        # PR 检查），真实 0 保留在覆盖里；但对比各项目实际 CI 耗时时应单列"有 Job 执行"
+        # 的样本，避免大量空运行把 P50 拉到 0 而误读。
+        attempts_with_jobs = {(j["run_id"], j.get("run_attempt")) for j in jobs}
+        executed_runs = [r for r in runs if (r["id"], r.get("run_attempt")) in attempts_with_jobs]
+        exec_runtimes = [v for v in (sec_to_min(r.get("attempt_runtime_seconds")) for r in executed_runs) if v is not None]
+        execution_jobs, execution_runs, job_keys = classify_execution(runs, jobs)
+        execution_job_durs = [sec_to_min(j["duration_seconds"]) for j in execution_jobs]
+        execution_runtimes = [v for v in (sec_to_min(r.get("attempt_runtime_seconds")) for r in execution_runs) if v is not None]
 
         rows.append({
             "仓库": repo_name,
             "总 Run 数": len(runs),
             "首跑/重跑/未知构成": f"{first_attempts}/{rerun_attempts}/{unknown_attempts}",
+            "有Job执行的Run数": len(executed_runs),
+            "执行Job数": len(execution_jobs),
+            "执行Job P50 耗时(分钟)": percentile(execution_job_durs, 0.5),
+            "执行Job P90 耗时(分钟)": percentile(execution_job_durs, 0.9),
+            "执行Attempt数": len(execution_runs),
+            "执行Attempt覆盖": f"{len(execution_runs)}/{len(runs)}",
+            "执行Attempt Runtime覆盖": f"{len(execution_runtimes)}/{len(execution_runs)}",
+            "Workflow Runtime P50(执行Attempt)": percentile(execution_runtimes, 0.5),
+            "Workflow Runtime P90(执行Attempt)": percentile(execution_runtimes, 0.9),
+            "有Job的Attempt数": len(job_keys),
+            "编排型Workflow(是/否)": (None if is_orchestration_workflow(execution_runs, job_keys) is None
+                                   else ("是" if is_orchestration_workflow(execution_runs, job_keys) else "否")),
             "总 Job 数": total,
             "Run 耗时覆盖": f"{len(wf_durs)}/{len(runs)}",
             "Run 耗时未知": len(runs) - len(wf_durs),
@@ -1216,6 +1275,9 @@ def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
             "平均 Run 耗时(分钟)": safe_div(sum(wf_durs), len(wf_durs)) if wf_durs else None,
             "P50 Run 耗时(分钟)": percentile(wf_durs, 0.5),
             "P90 Run 耗时(分钟)": percentile(wf_durs, 0.9),
+            "有效执行Run数(Runtime覆盖)": f"{len(exec_runtimes)}/{len(executed_runs)}",
+            "有效执行 P50 Runtime(分钟)": percentile(exec_runtimes, 0.5),
+            "有效执行 P90 Runtime(分钟)": percentile(exec_runtimes, 0.9),
             "平均 Job 耗时(分钟)": safe_div(sum(job_durs), len(job_durs)) if job_durs else None,
             "P50 Job 耗时(分钟)": percentile(job_durs, 0.5),
             "P90 Job 耗时(分钟)": percentile(job_durs, 0.9),
@@ -2140,6 +2202,14 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
         ]
 
     workflow_rank = rank(workflow_raw, ["repository", "workflow_name"], "run_e2e_minutes")
+    workflow_classification = {}
+    for repo, data in repos_data.items():
+        for row in analyze_workflow_stats(data.get("runs", []), data.get("jobs", [])):
+            workflow_classification[(repo, row["工作流"])] = row
+    for row in workflow_rank:
+        classification = workflow_classification[(row["repository"], row["workflow_name"])]
+        row["编排型Workflow(是/否)"] = classification["编排型Workflow(是/否)"]
+        row["执行Attempt覆盖"] = classification["执行Attempt覆盖"]
     job_rank = rank(job_raw, ["repository", "workflow_name", "job_name"], "execution_minutes")
     step_rank = rank(step_raw, ["repository", "workflow_name", "job_name", "step_name"], "execution_minutes")
     for rows in (workflow_rank, job_rank, step_rank):
@@ -2173,6 +2243,12 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
          "说明": f"成功 attempt；门槛≥{min_duration:g}分钟；未达门槛 {len(known) - len(e2e_samples)}，未知 {len(eligible) - len(known)}；按父 run 日期选窗"},
         {"指标": "Workflow Runtime覆盖", "数值": f"{runtime_count}/{len(eligible)}", "说明": "成功 attempt；不应用 E2E 门槛"},
     ]
+    coverage_rows.append({"指标": "执行分类口径", "数值": f"Job Runtime ≥{EXECUTION_JOB_MIN_SECONDS}秒",
+                          "说明": "执行Attempt至少含一个执行Job；有Job执行及有效执行Runtime包含任意Job，与执行Attempt口径不同；仓库标记按所有Workflow的attempt合并计算。"})
+    for (repo, workflow), row in workflow_classification.items():
+        coverage_rows.append({"指标": f"{repo} / {workflow} 执行Attempt覆盖",
+                              "数值": row["执行Attempt覆盖"],
+                              "说明": f"编排型Workflow：{row['编排型Workflow(是/否)']}；分母包含未知和编排attempt"})
     return {"Workflow Raw": workflow_raw, "Job Raw": job_raw, "Step Raw": step_raw,
             "Workflow E2E Distribution": distribution, "Workflow Drag Ranking": workflow_rank,
             "Longest Job Summary": job_rank, "Step Hotspots": step_rank,
