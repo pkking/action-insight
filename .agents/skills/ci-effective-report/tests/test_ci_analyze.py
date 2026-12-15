@@ -337,6 +337,15 @@ class ConfigTests(unittest.TestCase):
         drilldown_entries = MODULE.parse_config_entries(str(config_path), drilldown_only=True)["ascend/pytorch"]
         self.assertEqual({w["file"] for w in drilldown_entries}, {"pytorch_ci_trigger_pr.yml"})
 
+    def test_ms_swift_unified_ci_inventory(self):
+        config_path = Path(__file__).parents[4] / "etl" / "repos.yaml"
+        entries = MODULE.parse_config_entries(str(config_path))
+        self.assertEqual(
+            [(w["file"], w["name"], w["comparison_name"]) for w in entries["modelscope/ms-swift"]],
+            [("ci.yaml", "ci", "PR")],
+        )
+        self.assertNotIn("modelscope/ms-swift", MODULE.parse_config_entries(str(config_path), drilldown_only=True))
+
     def test_unified_config_preserves_resources_and_drilldown_inventory(self):
         import yaml
         root = Path(__file__).parents[4]
@@ -356,7 +365,7 @@ class ConfigTests(unittest.TestCase):
         # workflow must exist in the collection inventory (same file by construction).
         flagged = {(repo["repo"], workflow["file"])
                    for repo in config["repos"] for workflow in repo["workflows"] if workflow.get("npu_drilldown")}
-        self.assertEqual(len(flagged), 18)
+        self.assertEqual(len(flagged), 16)
         for repo_name, workflow_file in flagged:
             self.assertIn((repo_name, workflow_file), {(r, w) for r, wlist in files.items() for w in wlist})
         # Every drilldown entry must also be a report target.
