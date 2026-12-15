@@ -114,14 +114,27 @@ export async function executeBackfill(args: Args): Promise<void> {
     const all: Attempt[] = selected.rows;
     const done = new Set<string>();
     let header: string | undefined;
-    if (fs.existsSync(args.checkpoint!)) {
+    // Read directly and treat ENOENT as a fresh campaign; a prior existsSync
+    // check would open a time-of-check/time-of-use window on the file.
+    try {
       const lines = fs.readFileSync(args.checkpoint!, 'utf8').split('\n').filter(Boolean);
       header = lines[0];
       for (const line of lines.slice(1)) { try { const e = JSON.parse(line); if (TERMINAL.has(e.outcome)) done.add(`${e.run_id}:${e.run_attempt}`); } catch { /* skip */ } }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
     const expectedHeader = JSON.stringify({ db: (process.env.PG_DATABASE_URL ?? 'local').replace(/\/\/[^@]*@/, '//***@'), repo: args.repo, startDate: args.startDate, endDate: args.endDate, force: args.force });
     if (header && header !== expectedHeader && !args.force) throw new Error(`Checkpoint ${args.checkpoint} belongs to a different campaign`);
-    if (!header) fs.writeFileSync(args.checkpoint!, expectedHeader + '\n');
+    // 'wx' creates the header exclusively: a concurrent writer either wins the
+    // header or fails here instead of both processes appending to one file.
+    if (!header) {
+      try { fs.writeFileSync(args.checkpoint!, expectedHeader + '\n', { flag: 'wx' }); }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        const existing = fs.readFileSync(args.checkpoint!, 'utf8').split('\n')[0];
+        if (existing !== expectedHeader && !args.force) throw new Error(`Checkpoint ${args.checkpoint} belongs to a different campaign`);
+      }
+    }
     const pending = all.filter(row => !isCompleteAttempt(row) || args.force).filter(row => args.force || !done.has(`${row.run_id}:${row.run_attempt}`));
     const list = pending.slice(0, args.max);
     console.log(`${args.repo}: ${all.length} in scope, ${all.length - pending.length} protected-complete/recorded, processing ${list.length} of ${pending.length} pending (max ${args.max})`);
@@ -141,7 +154,7 @@ export async function executeBackfill(args: Args): Promise<void> {
     const outcomes: Record<string, number> = {};
     const record = (row: Attempt, outcome: Outcome) => {
       outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
-      fs.appendFileSync(args.checkpoint!, JSON.stringify({ run_id: row.run_id, run_attempt: row.run_attempt, outcome }) + '\n');
+      fs.appendFileSync(args.checkpoint!, JSON.stringify({ run_id: row.run_id, run_attempt: row.run_attempt, outcome }) + '\n', { flag: 'a', mode: 0o600 });
     };
 
     for (const row of list) {
