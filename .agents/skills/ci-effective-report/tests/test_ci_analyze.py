@@ -365,7 +365,7 @@ class ConfigTests(unittest.TestCase):
         # workflow must exist in the collection inventory (same file by construction).
         flagged = {(repo["repo"], workflow["file"])
                    for repo in config["repos"] for workflow in repo["workflows"] if workflow.get("npu_drilldown")}
-        self.assertEqual(len(flagged), 17)
+        self.assertEqual(len(flagged), 16)
         for repo_name, workflow_file in flagged:
             self.assertIn((repo_name, workflow_file), {(r, w) for r, wlist in files.items() for w in wlist})
         # Every drilldown entry must also be a report target.

@@ -20,10 +20,6 @@ repos:
   comparison_group: areal
 - repo: alibaba/ROLL
   workflows:
-  - file: ci-npu-mindspeed.yml
-    npu_drilldown: true
-    report_name: MindSpeed NPU Tests
-    comparison_name: PR
   - file: ci-npu-test.yml
     npu_drilldown: true
     report_name: Tests
@@ -231,9 +227,6 @@ repos:
   - file: ascend-a2-benchmark-ci.yml
   - file: agent-ascend-a2-tests.yml
   - file: agent-ascend-a5-tests.yml
-  - file: nvidia-h100.yml
-  - file: nvidia-h100-smoke.yml
-  - file: agent-h100-tests.yml
 - repo: Ascend/cann-container-image
   workflows:
   - file: build_cann.yml
