@@ -23,3 +23,7 @@ Historical `citest` rows retain their original `workflow_file` and remain histor
 ## Verification
 
 `npm run validate:repos` and `npm run validate:repos:online` both pass: 23 repositories and 66 workflow rules, NPU drill-down 16. This unblocks the online validation job on Dependabot PR #315.
+
+## Update (2026-12-18): upstream removed the NPU leg
+
+The current upstream `ci.yaml` keeps only `accelerator: cuda` in the `test` matrix and states that no Ascend runner is registered, so the NPU leg "sat pending forever" and was dropped. Consequently there is no live ms-swift NPU CI to drill down into; the 68 NPU job rows observed under `ci.yaml` in the local database predate this removal and all lack an assigned runner. Restoring a job-level (runner-label) NPU drill-down selector was evaluated and deferred: it would touch five report scripts for historical rows only. Revisit if upstream re-adds an NPU leg. Historical `citest_npu.yaml` rows remain reportable under the all-jobs rule.
