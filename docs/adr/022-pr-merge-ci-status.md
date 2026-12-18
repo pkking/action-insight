@@ -22,8 +22,11 @@ runners vs `gpu_e2e_test.yml` with `l20-8`).
    **GPU/other** (unmapped x86/GPU runners). Workflows without collected
    jobs have no class and contribute nothing — the badge renders "—".
 2. **Status semantics**: per class, the conclusion of the **latest linked
-   attempt that started at or before `merged_at`** (`wa.created_at <=
-   merged_at`). Badges: success ✓ (green), failure ✗ (red), cancelled ⊘
+   attempt with an effective start at or before `merged_at`**. Use the
+   attempt's own valid `run_started_at`; attempt 1 with a missing start uses
+   its valid `created_at` as an original-trigger proxy. A rerun without a
+   valid start is ineligible. Equal effective starts are broken by `run_id`
+   descending, then `run_attempt` descending. Badges: success ✓ (green), failure ✗ (red), cancelled ⊘
    (amber), no linked attempt of that class — (grey). The column header
    tooltip documents the classification and the "—" meaning.
 3. **Read model**: `fetchPrMergeCiStatus` computes both in one SQL pass
@@ -44,9 +47,10 @@ runners vs `gpu_e2e_test.yml` with `l20-8`).
   show "—" or an older attempt's conclusion until rebuild rounds complete
   the links. The PR drill-down's branch-matched view remains the
   authoritative per-PR timeline.
-- "Latest attempt started ≤ merged_at" can include a run that finished
-  after the merge; that matches "what the author saw when merging" closely
-  enough and avoids dropping in-flight CI.
+- As [ADR-043](043-workflow-attempt-trigger-evidence.md) explains, reruns
+  inherit the parent `created_at`, which is not start evidence. The first-run
+  proxy is only for badge eligibility, not duration; an eligible attempt may
+  finish after merge.
 - A workflow mixing NPU and non-NPU jobs classifies as NPU (any-evidence).
   None of the tracked pairings do this today.
 

@@ -188,12 +188,19 @@ export function buildWorkflowAttempts(
       && raw.status === inputRun.status && typeof raw.status === 'string';
     const runEvidence: TimingEvidence = { version: 1 };
     if (boundRun) {
-      const completedAt = raw.status === 'completed' ? rawTimestamp(raw.completed_at) : null;
+      // ADR-043 完成证据：显式 completed_at 优先；同一响应缺省时，status=completed 的
+      // updated_at 可作为带标记的完成代理（github_run.updated_at_proxy）。
+      let completedAt = raw.status === 'completed' ? rawTimestamp(raw.completed_at) : null;
+      let completionSource: TimingEvidence['completion_source'] = 'github_run.completed_at';
+      if (raw.status === 'completed' && !completedAt) {
+        completedAt = rawTimestamp(raw.updated_at);
+        completionSource = 'github_run.updated_at_proxy';
+      }
       if (completedAt) {
         addDuration(runEvidence, 'runtime_seconds', raw.run_started_at, completedAt);
         if (getRunAttempt(inputRun) === 1) addDuration(runEvidence, 'total_duration_seconds', raw.created_at, completedAt);
         if (runEvidence.runtime_seconds !== undefined || runEvidence.total_duration_seconds !== undefined) {
-          runEvidence.completion_source = 'github_run.completed_at';
+          runEvidence.completion_source = completionSource;
           runEvidence.completed_at = completedAt;
         }
       }
