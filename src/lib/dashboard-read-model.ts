@@ -587,7 +587,12 @@ export async function fetchPrJobConcurrencyCounts(
       await client.query("SET LOCAL work_mem = '128MB'");
       result = await client.query(
         `WITH jobs AS (
-             SELECT wj.created_at, wj.started_at, wj.completed_at
+             -- ADR-043: jobs collected without a start/completion timestamp store
+             -- '' (never a fabricated clock). Treat '' as unknown so the casts below
+             -- only ever see real timestamps.
+             SELECT NULLIF(wj.created_at, '') AS created_at,
+                    NULLIF(wj.started_at, '') AS started_at,
+                    NULLIF(wj.completed_at, '') AS completed_at
                FROM pr_workflow_attempts pwa
                JOIN pr_metrics pm ON pm.id = pwa.pr_metric_id
                JOIN workflow_jobs wj

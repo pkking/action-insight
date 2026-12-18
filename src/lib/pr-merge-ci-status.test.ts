@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('server-only', () => ({}));
 const { acquire, sql, release } = vi.hoisted(() => ({ acquire: vi.fn(), sql: vi.fn(), release: vi.fn() }));
 vi.mock('./db', () => ({ getDatabaseClient: acquire }));
-import { fetchPrMergeCiStatus } from './dashboard-read-model';
+import { fetchPrJobConcurrencyCounts, fetchPrMergeCiStatus } from './dashboard-read-model';
 
 const fetchStatus = () => fetchPrMergeCiStatus([{ id: 1, key: 'o/r' }], '2026-01-01', '2026-01-07');
 
@@ -52,6 +52,28 @@ describe('merge CI attempt eligibility', () => {
       expect(result.get(3)?.gpuConclusion).toBe('success');
       expect(result.has(5)).toBe(false); expect(result.has(9)).toBe(false);
       expect(result.get(6)?.npuConclusion).toBe('failure');
+    } finally { await client.end(); }
+  });
+});
+
+describe('PR job concurrency over jobs without timestamps', () => {
+  it.skipIf(!process.env.DASHBOARD_TIMING_TEST_DATABASE_URL)('treats empty-string job timestamps as unknown instead of failing', async () => {
+    const { Client } = await import('pg');
+    const client = new Client({ connectionString: process.env.DASHBOARD_TIMING_TEST_DATABASE_URL });
+    await client.connect();
+    try {
+      // Mirrors what the collector stores when GitHub omits a job clock (ADR-043: '' not a fabricated time).
+      await client.query(`CREATE TEMP TABLE pr_metrics (id integer, repo_id integer, merged_at text, created_at text);
+        CREATE TEMP TABLE pr_workflow_attempts (pr_metric_id integer, run_id integer, run_attempt integer);
+        CREATE TEMP TABLE workflow_jobs (run_id integer, run_attempt integer, job_id integer, created_at text, started_at text, completed_at text);
+        CREATE TEMP TABLE runs (id integer, repo_id integer);
+        INSERT INTO runs VALUES (1, 1);
+        INSERT INTO pr_metrics VALUES (1, 1, '2026-01-03T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO pr_workflow_attempts VALUES (1, 1, 1);
+        INSERT INTO workflow_jobs VALUES (1, 1, 1, '', '', ''), (1, 1, 2, '2026-01-02T00:00:00Z', '2026-01-02T00:01:00Z', '2026-01-02T00:10:00Z');`);
+      vi.mocked(acquire).mockResolvedValue({ query: client.query.bind(client), release });
+      const counts = await fetchPrJobConcurrencyCounts([{ id: 1, key: 'o/r' }], '2026-01-01', '2026-01-07', ['2026-01-02T00:05:00Z', '2026-01-02T00:20:00Z']);
+      expect(counts).toEqual([{ pendingJobs: 0, runningJobs: 1 }, { pendingJobs: 0, runningJobs: 0 }]);
     } finally { await client.end(); }
   });
 });
