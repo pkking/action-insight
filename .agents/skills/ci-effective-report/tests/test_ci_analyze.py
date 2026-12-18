@@ -39,6 +39,50 @@ def _step(job_id, num, name, dur_sec, conclusion="success"):
     }
 
 
+class ExecutionClassificationTests(unittest.TestCase):
+    def test_boundary_and_attempt_identity(self):
+        self.assertFalse(MODULE.is_execution_job(_job(1, 1, 'zero', 0)))
+        self.assertFalse(MODULE.is_execution_job(_job(2, 1, 'short', 59.9)))
+        self.assertFalse(MODULE.is_execution_job(_job(3, 1, 'unknown', None)))
+        self.assertTrue(MODULE.is_execution_job(_job(4, 1, 'boundary', 60)))
+        runs = [_run(1, 'CI', 10), _run(1, 'CI', 10)]
+        runs[0]['run_attempt'], runs[1]['run_attempt'] = 1, 2
+        job = _job(4, 1, 'boundary', 60)
+        job['run_attempt'] = 2
+        execution_jobs, execution_runs, job_keys = MODULE.classify_execution(runs, [job])
+        self.assertEqual(execution_jobs, [job])
+        self.assertEqual(execution_runs, [runs[1]])
+        self.assertEqual(job_keys, {(1, 2)})
+        stats = MODULE.analyze_workflow_stats(runs, [job])[0]
+        self.assertEqual(stats['执行Attempt覆盖'], '1/2')
+        self.assertEqual(stats['编排型Workflow(是/否)'], '否')
+        # 无 Job 的 attempt（被跳过/取消）不进入编排型分母：正常项目不会被误标。
+        runs.extend([_run(3, 'CI', 10), _run(4, 'CI', 10)])
+        self.assertEqual(MODULE.analyze_workflow_stats(runs, [job])[0]['编排型Workflow(是/否)'], '否')
+        short = _job(9, 1, 'short', 5)
+        short['run_attempt'] = 1
+        self.assertEqual(MODULE.analyze_workflow_stats(runs, [job, short])[0]['编排型Workflow(是/否)'], '否')
+        self.assertTrue(MODULE.is_orchestration_workflow([], {(1, 1)}))
+        self.assertIsNone(MODULE.is_orchestration_workflow([], set()))
+
+    def test_comparison_all_repos_and_empty(self):
+        run = _run(1, 'CI', 100)
+        run['attempt_runtime_seconds'] = 120
+        repos = {'empty': {'runs': [run], 'jobs': [_job(1, 1, 'short', 0)]},
+                 'execution': {'runs': [run], 'jobs': [_job(2, 1, 'test', 60)]}}
+        rows = MODULE.analyze_comparison(repos)
+        columns = {'执行Job数', '执行Job P50 耗时(分钟)', '执行Job P90 耗时(分钟)', '执行Attempt数',
+                   'Workflow Runtime P50(执行Attempt)', 'Workflow Runtime P90(执行Attempt)', '编排型Workflow(是/否)'}
+        self.assertTrue(all(columns <= row.keys() for row in rows))
+        self.assertEqual(rows[0]['执行Attempt覆盖'], '0/1')
+        self.assertIsNone(rows[0]['执行Job P50 耗时(分钟)'])
+        self.assertIsNone(rows[0]['Workflow Runtime P50(执行Attempt)'])
+        self.assertEqual(rows[1]['执行Attempt数'], 1)
+        self.assertEqual(rows[1]['Workflow Runtime P50(执行Attempt)'], 2)
+        metrics = MODULE.build_report_mode_data(repos)['Management Metrics']
+        self.assertTrue(any(row['数值'] == '0/1' and '编排型Workflow：是' in row['说明'] for row in metrics))
+
+
 class JobEvidenceTests(unittest.TestCase):
     def test_legacy_reversed_and_equal_clocks(self):
         t = "2026-01-01T00:00:00Z"
