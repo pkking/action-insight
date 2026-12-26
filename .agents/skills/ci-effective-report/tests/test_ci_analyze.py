@@ -889,7 +889,7 @@ class RerunTimingTests(unittest.TestCase):
         steps.append({**_step(10, 2, "wrong-run", 300), "run_id": 2, "run_attempt": 1})
         data = {"o/r": {"runs": runs, "jobs": jobs, "steps": steps, "pr_metrics": [], "pr_workflows": []}}
         report = MODULE.build_report_mode_data(data)
-        self.assertEqual([(s["run_attempt"], s["step_name"]) for s in report["Step Raw"]], [(1, "step-1"), (2, "step-2")])
+        self.assertEqual([(s["run_attempt"], s["step_name"], s["关联状态"]) for s in report["Step Raw"]], [(1, "step-1", "matched"), (2, "step-2", "matched"), (1, "wrong-run", "unmatched_parent_only")])
         drilldown = MODULE.build_drilldown_data(data)
         self.assertEqual([[j["name"] for j in r["jobs"]] for r in drilldown["runs"]], [["job-1"], ["job-2"]])
         self.assertEqual([r["jobs"][0]["steps"][0]["name"] for r in drilldown["runs"]], ["step-1", "step-2"])
@@ -979,7 +979,7 @@ class ReportModeTests(unittest.TestCase):
         self.assertEqual(monthly["Workflow Raw"][0]["workflow_run_id"], 1)
         self.assertEqual(monthly["Job Raw"][0]["job_id"], 10)
         self.assertEqual(monthly["Step Raw"][0]["step_name"], "Run tests")
-        self.assertEqual([row["数值"] for row in monthly["Management Summary"] if str(row["指标"]).startswith("Workflow E2E分布")], [1, 1, 0, 0])
+        self.assertEqual([row["数值"] for row in monthly["Management Summary"] if str(row["指标"]).startswith("全部触发 Workflow E2E分布")], [1, 1, 0, 0])
         judgment = next(row for row in monthly["Management Summary"] if row["指标"] == "月度判定")
         self.assertEqual(judgment["数值"], "不达标")  # run 级达标率 50%（90min + 30min 成功 run）
         self.assertEqual(judgment["说明"], "主要矛盾在执行阶段")
@@ -997,7 +997,7 @@ class ReportModeTests(unittest.TestCase):
         repos_data["o/r"]["runs"].append(_run(4, "E2E", 2 * 60))                           # below validity threshold
         monthly = MODULE.build_report_mode_sheets(repos_data, "monthly_summary")
         summary = {row["指标"]: row for row in monthly["Management Summary"]}
-        self.assertEqual([summary[f"Workflow E2E分布 {b}"]["数值"] for b in ("<60m", "60-120m", "120-240m", ">240m")], [1, 1, 0, 0])
+        self.assertEqual([summary[f"全部触发 Workflow E2E分布 {b}"]["数值"] for b in ("<60m", "60-120m", "120-240m", ">240m")], [1, 1, 0, 0])
         self.assertEqual(summary["Workflow E2E 达标率(%)"].get("数值"), 50.0)
 
     def test_pr_stats_uses_envelope_ci_e2e_from_pr_metrics(self):
@@ -1028,3 +1028,235 @@ class ReportModeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_unmatched_raw_rows_do_not_change_aggregates(self):
+        from unittest.mock import patch
+        run = {**_run(1, "CI", 600), "run_attempt": 1}
+        job = {**_job(10, 1, "test", 3600), "run_attempt": 1, "labels": [], "card_model": "linux-aarch64-a2", "card_count": 2}
+        step = {**_step(10, 1, "Run tests", 300), "run_id": 1, "run_attempt": 1}
+        lost_job = {**_job(11, 1, "lost", 60), "run_attempt": 2, "labels": []}
+        lost_step = {**_step(11, 2, "lost step", 60), "run_id": 1, "run_attempt": 2}
+
+        def fetch(extra):
+            with patch.object(MODULE, "fetch_runs", return_value=[run]), patch.object(MODULE, "fetch_jobs", return_value=[job] + ([lost_job] if extra else [])), patch.object(MODULE, "fetch_steps", return_value=[step] + ([lost_step] if extra else [])), patch.object(MODULE, "fetch_pr_metrics", return_value=[]), patch.object(MODULE, "fetch_pr_workflows", return_value=[]):
+                return MODULE.fetch_all_for_repo(None, 1, "2026-07-01", "2026-07-31")
+
+        baseline, extended = fetch(False), fetch(True)
+        def aggregates(data):
+            repos = {"o/r": data}
+            return (MODULE.analyze_step_stats(data["steps"]), MODULE.build_machine_hours_rows(repos),
+                    MODULE.analyze_workflow_stats(data["runs"], data["jobs"]),
+                    MODULE.analyze_job_stats(data["runs"], data["jobs"]),
+                    MODULE.analyze_comparison(repos))
+        self.assertEqual(aggregates(baseline), aggregates(extended))
+        a, b = (MODULE.build_report_mode_data({"o/r": data}) for data in (baseline, extended))
+        for sheet in ("Workflow Drag Ranking", "Longest Job Summary", "Step Hotspots", "Management Metrics"):
+            self.assertEqual(a[sheet], b[sheet])
+        for sheet, key, expected in (("Job Raw", "job_id", 11), ("Step Raw", "job_id", 11)):
+            self.assertEqual(len(b[sheet]), len(a[sheet]) + 1)
+            row = b[sheet][-1]
+            self.assertEqual((row[key], row["workflow_run_id"], row["run_attempt"], row["关联状态"]), (expected, 1, 2, "unmatched_parent_only"))
+        self.assertEqual(b["Step Raw"][-1]["step_number"], 2)
+
+    def test_cohort_key_is_consistent_for_missing_and_unnormalized_values(self):
+        cases = [({"workflow_file": None, "workflow_path": None, "name": None}, [], ("未知", "")),
+                 ({"workflow_file": "", "workflow_path": "", "name": "CI"}, [], ("CI", "")),
+                 ({"workflow_file": "e2e.yml", "name": "dynamic name"}, [{"file": "e2e.yml", "name": "Canonical", "comparison_name": "Nightly"}], ("Canonical", "e2e.yml"))]
+        for updates, entries, expected in cases:
+            with self.subTest(updates=updates):
+                run = {**_run(1, "CI", 600, "schedule"), **updates}
+                data = {"o/r": {"runs": [run], "jobs": [], "steps": []}}
+                report = MODULE.build_report_mode_sheets(data, "monthly_summary", {"o/r": entries})
+                raw, ranked = report["Workflow Raw"][0], report["Diagnostic Appendix"][0]
+                stats = MODULE.analyze_workflow_stats([run], [], repo="o/r", workflows=entries)[0]
+                self.assertEqual((raw["workflow_name"], raw["workflow_file"]), expected)
+                self.assertEqual((ranked["workflow_name"], ranked["workflow_file"], ranked["scope"]), (raw["workflow_name"], raw["workflow_file"], raw["scope"]))
+                self.assertEqual((stats["工作流"], stats["工作流文件"], stats["统计范围"]), (raw["workflow_name"], raw["workflow_file"], raw["scope"]))
+
+    def test_cohort_surfaces_and_timing(self):
+        import contextlib
+        import io
+        import tempfile
+        entries = {"o/r": [{"name": "CI", "file": "e2e.yml", "comparison_name": "Nightly"},
+                           {"name": "CI", "file": "other.yml"}]}
+        runs = [{**_run(1, "CI", None, "schedule"), "run_attempt": 1},
+                {**_run(1, "CI", None, "schedule"), "run_attempt": 2},
+                {**_run(2, "CI", None, "pull_request"), "run_attempt": 1},
+                {**_run(3, "CI", None, "pull_request"), "run_attempt": None, "timing_source": "parent_fallback"},
+                {**_run(4, "CI", None, "push"), "workflow_file": "other.yml", "run_attempt": 1}]
+        jobs = [{**_job(i, r["id"], "test", None), "run_attempt": r["run_attempt"], "queue_duration_seconds": None, "created_at": None} for i, r in enumerate(runs, 1)]
+        data = {"o/r": {"runs": runs, "jobs": jobs, "steps": []}}
+        stats = MODULE.analyze_workflow_stats(runs, jobs, repo="o/r", workflows=entries["o/r"])
+        scheduled = next(r for r in stats if r["工作流文件"] == "e2e.yml" and r["统计范围"] == "定时 Nightly")
+        self.assertIsNone(scheduled["调度周期(分钟)"])
+        self.assertEqual(scheduled["排队覆盖"], "0/2")
+        for column in ("平均排队(分钟)", "P50 排队(分钟)", "P90 排队(分钟)"):
+            self.assertIsNone(scheduled[column])
+        pr = next(r for r in stats if r["统计范围"] == "其他触发（pull_request）")
+        self.assertEqual(pr["运行次数"], 1)
+        self.assertEqual(next(r for r in stats if r["统计范围"] == "历史记录（pull_request）")["运行次数"], 1)
+        later = {**runs[0], "id": 9, "created_at": "2026-07-16T10:00:00Z"}
+        self.assertEqual(next(r for r in MODULE.analyze_workflow_stats(runs + [later], jobs, repo="o/r", workflows=entries["o/r"]) if r["统计范围"] == "定时 Nightly")["调度周期(分钟)"], 1440)
+        comparison = MODULE.analyze_comparison(data, entries)[0]
+        self.assertEqual(comparison["统计范围"], "全部触发")
+        self.assertEqual(sum(int(part.rsplit(": ", 1)[1]) for part in comparison["Workflow cohort 分布"].split("；")), comparison["总 Run 数"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            MODULE.print_summary(data, entries)
+        self.assertIn("CI / e2e.yml / 定时 Nightly: 2 次", out.getvalue())
+        self.assertIn("CI / other.yml / 全部触发: 1 次", out.getvalue())
+        daily = MODULE.build_report_mode_sheets(data, "daily_diagnostic", entries)
+        row = next(r for r in daily["Daily Drill-down"] if r["scope"] == "定时 Nightly")
+        self.assertEqual(row["timing_coverage"], "0/2")
+        self.assertIsNone(row["avg_runtime_minutes"])
+        self.assertTrue(all(set(r) == set(daily["Current Problems"][0]) for r in daily["Current Problems"]))
+        job_row = MODULE.analyze_job_stats(runs, jobs, repo="o/r", workflows=entries["o/r"])[0]
+        self.assertIsNone(job_row["平均排队(分钟)"])
+        self.assertEqual(job_row["排队覆盖"], "0/2")
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "out.html")
+            MODULE.write_html_report(path, "o/r", "2026-07-01", "2026-07-31", runs, jobs, [], None, False, 0, "", entries["o/r"])
+            html = Path(path).read_text()
+            self.assertIn("定时 Nightly", html)
+            self.assertIn("其他触发（pull_request）", html)
+
+    def test_event_distribution_and_raw_unmatched(self):
+        from unittest.mock import patch
+        runs = [{**_run(i, "CI", 600, event), "run_attempt": 1} for i, event in enumerate(("schedule", "pull_request", None), 1)]
+        unmatched = {**_job(10, 1, "lost", 60), "run_attempt": 2}
+        step = {**_step(10, 1, "lost step", 60), "run_id": 1, "run_attempt": 2}
+        with patch.object(MODULE, "fetch_runs", return_value=runs), patch.object(MODULE, "fetch_jobs", return_value=[unmatched]), patch.object(MODULE, "fetch_steps", return_value=[step]), patch.object(MODULE, "fetch_pr_metrics", return_value=[]), patch.object(MODULE, "fetch_pr_workflows", return_value=[]):
+            fetched = MODULE.fetch_all_for_repo(None, 1, "2026-07-01", "2026-07-31")
+        report = MODULE.build_report_mode_data({"o/r": fetched})
+        self.assertEqual((report["Job Raw"][0]["run_attempt"], report["Job Raw"][0]["关联状态"]), (2, "unmatched_parent_only"))
+        self.assertEqual((report["Step Raw"][0]["run_attempt"], report["Step Raw"][0]["关联状态"]), (2, "unmatched_parent_only"))
+        self.assertEqual(MODULE.analyze_workflow_stats(runs, [])[0]["触发类型"], "pull_request: 1；schedule: 1；unknown: 1")
+
+    def test_nightly_flag_does_not_change_independent_totals(self):
+        runs = [{**_run(i, "CI", 600, event), "run_attempt": 1} for i, event in enumerate(("schedule", "pull_request", "push"), 1)]
+        jobs = [{**_job(i, i, "test", 3600), "run_attempt": 1, "labels": [], "card_model": "linux-aarch64-a2", "card_count": 2} for i in range(1, 4)]
+        steps = [{**_step(i, 1, "Run tests", 300), "run_id": i, "run_attempt": 1} for i in range(1, 4)]
+        prs = [{"id": 10, "pr_number": 1, "ci_duration_seconds": 5400}]
+        data = {"o/r": {"runs": runs, "jobs": jobs, "steps": steps, "pr_metrics": prs}}
+        plain = {"o/r": [{"name": "CI", "file": "e2e.yml"}]}
+        nightly = {"o/r": [{"name": "CI", "file": "e2e.yml", "comparison_name": "Nightly"}]}
+        a, b = MODULE.analyze_comparison(data, plain)[0], MODULE.analyze_comparison(data, nightly)[0]
+        self.assertEqual((a["平均 CI 时长(分钟)"], a["总 Job 数"]), (b["平均 CI 时长(分钟)"], b["总 Job 数"]))
+        a_report = MODULE.build_report_mode_data(data, plain)
+        b_report = MODULE.build_report_mode_data(data, nightly)
+        self.assertEqual(sum(row["execution_minutes"] for row in a_report["Step Raw"]), 15)
+        self.assertEqual(sum(row["execution_minutes"] for row in a_report["Step Raw"]), sum(row["execution_minutes"] for row in b_report["Step Raw"]))
+        self.assertEqual(sum(row["execution_minutes"] for row in a_report["Job Raw"]), sum(row["execution_minutes"] for row in b_report["Job Raw"]))
+        self.assertEqual(a["平均 CI 时长(分钟)"], 90)
+        def totals(config):
+            # Match the report pipeline: classification uses config; resource and generic
+            # step aggregation consume the same original all-event inputs.
+            MODULE.build_report_mode_data(data, config)
+            return (MODULE.analyze_comparison(data, config)[0]["平均 CI 时长(分钟)"],
+                    MODULE.build_machine_hours_rows(data)[0]["加速卡机时"],
+                    MODULE.analyze_step_stats(steps)[0]["执行次数"])
+        self.assertEqual(totals(plain), (90, 5.5, 3))
+        self.assertEqual(totals(plain), totals(nightly))
+
+    def test_daily_union_schema_without_workflows(self):
+        from unittest.mock import patch
+        fake = {"Workflow Drag Ranking": [], "Longest Job Summary": [{"job_name": "j", "run_count": 1}], "Step Hotspots": [{"step_name": "s", "run_count": 1}], "Workflow Raw": [], "Job Raw": [], "Step Raw": []}
+        with patch.object(MODULE, "build_report_mode_data", return_value=fake):
+            rows = MODULE.build_report_mode_sheets({}, "daily_diagnostic")["Current Problems"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(set(rows[0]), set(rows[1]))
+        self.assertEqual(rows[1]["step_name"], "s")
+
+    def test_step_without_run_identity_never_enters_aggregates(self):
+        run = {**_run(1, "CI", 600), "run_attempt": None}
+        job = {**_job(10, 1, "test", 300), "run_attempt": None}
+        linked_step = {**_step(10, 1, "linked", 60), "run_id": 1, "run_attempt": None}
+        orphan_step = {**_step(10, 2, "orphan", 60), "run_id": None, "run_attempt": None}
+        data = {"o/r": {"runs": [run], "jobs": [job], "steps": [linked_step, orphan_step]}}
+        report = MODULE.build_report_mode_data(data)
+        self.assertEqual([(s["step_name"], s["关联状态"]) for s in report["Step Raw"]],
+                         [("linked", "matched"), ("orphan", "unmatched_parent_only")])
+        self.assertEqual([row["step_name"] for row in report["Step Hotspots"]], ["linked"])
+
+    def test_all_trigger_unknown_distribution_is_blank(self):
+        report = MODULE.build_report_mode_data({"o/r": {"runs": [], "jobs": []}})
+        metrics = {row["指标"]: row for row in report["Management Metrics"]}
+        self.assertEqual(metrics[">240m 长尾占比(%)"]["数值"], "")
+        for bucket in ("<60m", "60-120m", "120-240m", ">240m"):
+            self.assertEqual(metrics[f"全部触发 Workflow E2E分布 {bucket}"]["说明"], "")
+
+    def test_exact_threshold_is_eligible_everywhere(self):
+        run = _run(1, "CI", 300, event="schedule")
+        run["run_attempt"] = 1
+        entries = {"o/r": [{"name": "CI", "file": "e2e.yml", "comparison_name": "Nightly"}]}
+        stats = MODULE.analyze_workflow_stats([run], [], min_duration=5, repo="o/r", workflows=entries["o/r"])[0]
+        self.assertEqual((stats["E2E覆盖"], stats["E2E未达门槛"]), ("1/1", 0))
+        metrics = {row["指标"]: row for row in MODULE.build_report_mode_data(
+            {"o/r": {"runs": [run], "jobs": []}}, entries, 5)["Management Metrics"]}
+        self.assertEqual(metrics["定时 Nightly E2E覆盖"]["数值"], "1/1")
+
+    def test_overview_reports_queue_coverage(self):
+        row = MODULE.build_overview([{
+            "repo": "o/r", "workflow_name": "CI", "total_run_count": 1, "success_run_count": 1,
+            "total_job_count": 3, "success_job_count": 2, "min_duration": 5,
+            "durations": [10], "queues": [1],
+        }])[0]
+        self.assertEqual(row["排队覆盖率"], "1/2")
+
+    def test_default_workflow_stats_do_not_add_runtime_average(self):
+        stats = MODULE.analyze_workflow_stats([_run(1, "CI", 600)], [], repo="o/r",
+                                              workflows=[{"name": "CI", "file": "e2e.yml"}])[0]
+        self.assertNotIn("平均Runtime(分钟)", stats)
+
+
+class NightlyCohortTests(unittest.TestCase):
+    def test_mixed_and_empty_schedule(self):
+        entries = [{"name": "CI", "file": "e2e.yml", "comparison_name": "Nightly"},
+                   {"name": "CI", "file": "gpu.yml", "comparison_name": "Nightly"}]
+        runs = []
+        for rid, event, attempt, conclusion, duration in [(1, "schedule", 1, "failure", 120),
+                (1, "schedule", 2, None, None), (2, "pull_request", 1, "success", 600),
+                (3, "workflow_dispatch", 1, "success", 600), (4, None, 1, "failure", None)]:
+            run = _run(rid, "CI", duration, event=event, conclusion=conclusion)
+            run.update(run_attempt=attempt, attempt_runtime_seconds=120 if rid == 1 and attempt == 1 else None)
+            runs.append(run)
+        other = _run(5, "CI", 600, event="pull_request")
+        other.update(run_attempt=1, workflow_file="gpu.yml")
+        runs.append(other)
+        historical = _run(6, "CI", None, event="schedule")
+        historical.update(run_attempt=None, timing_source="parent_fallback")
+        runs.append(historical)
+        job = _job(1, 1, "test", 120); job["run_attempt"] = 1
+        rows = MODULE.analyze_workflow_stats(runs, [job], repo="o/r", workflows=entries)
+        scheduled = next(r for r in rows if r["工作流文件"] == "e2e.yml" and r["统计范围"] == "定时 Nightly")
+        self.assertEqual(scheduled["运行次数"], 2)
+        self.assertEqual(scheduled["结论分布"], "failure: 1；unknown: 1")
+        self.assertEqual(scheduled["Runtime覆盖"], "1/2")
+        self.assertEqual(scheduled["执行Attempt覆盖"], "1/2")
+        gpu = next(r for r in rows if r["工作流文件"] == "gpu.yml" and r["统计范围"] == "定时 Nightly")
+        self.assertEqual(gpu["运行次数"], 0)
+        self.assertIsNone(gpu["平均E2E(分钟)"])
+        self.assertEqual(sum(r["运行次数"] for r in rows), len(runs))
+        report = MODULE.build_report_mode_data({"o/r": {"runs": runs, "jobs": [job]}}, {"o/r": entries})
+        metrics = {r["指标"]: r for r in report["Management Metrics"]}
+        self.assertEqual(metrics["定时 Nightly E2E覆盖"]["数值"], "0/0")
+        self.assertEqual(metrics["定时 Nightly E2E分布 <60m"]["说明"], "无达标样本，不计算占比")
+
+    def test_schedule_buckets_keep_success_and_duration_threshold(self):
+        entries = [{"name": "CI", "file": "e2e.yml", "comparison_name": "Nightly"}]
+        runs = []
+        for rid, event, conclusion, duration in [(1, "schedule", "success", 600),
+                (2, "schedule", "success", 60), (3, "schedule", "success", None),
+                (4, "schedule", "failure", 7200), (5, "pull_request", "success", 7200)]:
+            run = _run(rid, "CI", duration, event=event, conclusion=conclusion)
+            run["run_attempt"] = 1
+            runs.append(run)
+        metrics = {r["指标"]: r for r in MODULE.build_report_mode_data(
+            {"o/r": {"runs": runs, "jobs": []}}, {"o/r": entries}, 5)["Management Metrics"]}
+        self.assertEqual(metrics["定时 Nightly E2E覆盖"]["数值"], "1/3")
+        self.assertEqual(metrics["定时 Nightly E2E分布 <60m"]["数值"], 1)
+        self.assertEqual(metrics["定时 Nightly E2E分布 <60m"]["说明"], "100.0%")
+        self.assertEqual(metrics["全部触发 Workflow E2E分布 120-240m"]["数值"], 1)
+        self.assertEqual(MODULE.workflow_group_key(runs[0], "o/r", [])[3], "全部触发")
