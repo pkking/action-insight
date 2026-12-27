@@ -11,7 +11,7 @@ description: Use when CI efficiency or drilldown reports need missing, stale, or
 
 完成后必须同时满足：
 
-1. PostgreSQL 服务可连接，schema 已迁移。
+1. PostgreSQL 服务可连接，schema 已初始化或重放至最新 `pg/schema.sql`。
 2. 指定仓库和日期窗口的 runs/jobs 已采集；需要步骤分析时 steps 也已采集。
 3. 对每个目标仓库输出 runs、jobs、steps 覆盖计数和缺口原因。
 4. 若报告需要 PR 指标，明确提示后续运行 `npm run rebuild:pr-artifacts`；不要把 raw collection 冒充 PR artifact rebuild。
@@ -50,13 +50,19 @@ export PG_DATABASE_URL='postgresql://action_insight:action_insight@localhost:543
 
 以仓库 `.env`、compose 配置和当前运行状态为准；不得把密码写入 skill、日志或提交。若连接串已在环境中，优先复用 `PG_DATABASE_URL`。
 
-若 schema 尚未存在，按仓库维护入口执行：
+若 schema 尚未存在（新库或旧库缺少新表/列），使用仓库的幂等 schema 初始化/重放路径。新库由 `docker compose up -d postgres` 首次 initdb 自动挂载执行 `pg/schema.sql`；已有库执行：
 
 ```bash
-npm run migrate:supabase
+psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql
 ```
 
-迁移失败时停止，不向空库采集，也不伪造“采集成功”。
+宿主机没有 `psql` 时可在容器内重放：
+
+```bash
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U action_insight -d action_insight -f - < pg/schema.sql
+```
+
+schema 应用失败时停止，不向空库采集，也不伪造“采集成功”。
 
 ## 采集 raw runs/jobs
 

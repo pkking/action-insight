@@ -47,7 +47,7 @@ uv run scripts/ci_analyze.py \
 
 ## 报告契约
 
-- `comparison_name: Nightly` 按文件配置识别；定时与其他事件分组及覆盖遵循 [ADR-048 覆盖与比较](../../../docs/adr/048-attempt-level-duration-contract.md#覆盖与比较)，不得从名称推断。
+- `comparison_name: Nightly` 按文件配置识别；定时与其他事件分组及覆盖遵循 [ADR-048 Coverage and comparison](../../../docs/adr/048-attempt-level-duration-contract.md#coverage-and-comparison)，不得从名称推断。
 
 - 报告模式的 Attempt 耗时分布、时长门槛及覆盖遵循 ADR-048；主耗时为成功 attempt 的 `runtime_seconds`（本次 `run_started_at → 完成`），不再展示 trigger-based Workflow E2E/触发等待。PR 侧 CI E2E 使用 `pr_metrics.ci_duration_seconds` 包络口径（最早 run 创建 → 最晚 run 结束），仅用于 PR 统计，不与 attempt 级分布混用。
 - 报告模式（`--report-mode`）Excel 必含 `Workflow Raw`、`Job Raw`、`Step Raw`，保存窗口内所有可用 run/job/step 行及可追溯标识；非 PR workflow 也不得遗漏。默认 Excel 不含这三个原始数据表。

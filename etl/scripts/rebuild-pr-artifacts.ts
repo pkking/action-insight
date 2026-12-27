@@ -36,7 +36,7 @@ function resolveGitHubToken(repoKey: string, tokens: string[], index: number): s
 
 const CLI_HELP = `Usage: npx tsx etl/scripts/rebuild-pr-artifacts.ts [options]
 
-Rebuild PR metrics and PR workflow links from raw runs already stored in Turso.
+Rebuild PR metrics and PR workflow links from raw runs already stored in PostgreSQL.
 
 Options:
   --repo, -r <owner/repo>     Rebuild one repo. Can be repeated.
