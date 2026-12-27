@@ -1,6 +1,6 @@
 # ADR-043: Workflow attempt trigger evidence
 
-**状态：部分实现，尚未完成验收。** 本文是 Workflow attempt 计时、样本覆盖与展示的唯一契约；实现现状见「现状与剩余收口」。本 ADR 取代 [ADR-023](023-attempt-duration-rerun-semantics.md) 中重跑 Total 等于 Runtime、缺少开始时沿用旧值的做法；延续 [ADR-015](015-queue-metric-boundaries.md) 的 Workflow 首个 Job 开始边界，并明确 Job 启动前等待不等同于 runner 排队。[ADR-020](020-pr-ci-cycles-card-hours.md) 的 PR 生命周期包络不变；其 drill-down 的 attempt 计时遵循本文。
+**状态：已废弃（Superseded by [ADR-048](048-attempt-level-duration-contract.md)，2026-12-27）。** 本文仅作为历史快照保留，不再作为实现、报告或评审契约；新契约见 ADR-048。原状态为：部分实现，尚未完成验收。本 ADR 取代 [ADR-023](023-attempt-duration-rerun-semantics.md) 中重跑 Total 等于 Runtime、缺少开始时沿用旧值的做法；延续 [ADR-015](015-queue-metric-boundaries.md) 的 Workflow 首个 Job 开始边界，并明确 Job 启动前等待不等同于 runner 排队。[ADR-020](020-pr-ci-cycles-card-hours.md) 的 PR 生命周期包络不变；其 drill-down 的 attempt 计时遵循本文。
 
 ## 决策：按 attempt 验证端点
 

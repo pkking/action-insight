@@ -47,7 +47,7 @@ runners vs `gpu_e2e_test.yml` with `l20-8`).
   show "—" or an older attempt's conclusion until rebuild rounds complete
   the links. The PR drill-down's branch-matched view remains the
   authoritative per-PR timeline.
-- As [ADR-043](043-workflow-attempt-trigger-evidence.md) explains, reruns
+- As [ADR-048](048-attempt-level-duration-contract.md) explains, reruns
   inherit the parent `created_at`, which is not start evidence. The first-run
   proxy is only for badge eligibility, not duration; an eligible attempt may
   finish after merge.

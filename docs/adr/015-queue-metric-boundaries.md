@@ -1,6 +1,6 @@
 # ADR-015: Queue metrics are execution-scoped
 
-**Status**: Accepted  
+**Status**: Accepted; Workflow Queue definition superseded by [ADR-048](048-attempt-level-duration-contract.md)
 **Date**: 2026-09-16
 
 ## Context
