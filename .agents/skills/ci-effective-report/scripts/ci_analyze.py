@@ -1577,14 +1577,25 @@ def build_drilldown_data(repos_data: dict, step_map: dict | None = None, min_min
         jobs_by_run = defaultdict(list)
         for j in data.get("jobs", []):
             jobs_by_run[(j["run_id"], j.get("run_attempt"))].append(j)
+
+        def attempt_bounds(run, rjobs):
+            """Attempt endpoints for display/gantt; never span parent run idle gaps."""
+            job_created = [j.get("created_at") for j in rjobs if j.get("created_at")]
+            job_completed = [j.get("completed_at") for j in rjobs if j.get("completed_at")]
+            started = run.get("attempt_started_at") or (min(job_created) if job_created else None) or run.get("created_at") or ""
+            completed = run.get("attempt_completed_at") or (max(job_completed) if job_completed else None) or run.get("updated_at") or ""
+            return started, completed
+
         # all_runs: run-level summary for CSV export, no threshold filter
         for r in data.get("runs", []):
             rjobs = jobs_by_run.get((r["id"], r.get("run_attempt")), [])
+            started, completed = attempt_bounds(r, rjobs)
             all_runs.append({
                 "repo": repo,
                 "author": run_author.get((repo, r["id"], r.get("run_attempt")), ""),
-                "created": r.get("created_at", ""),
-                "updated": r.get("updated_at", ""),
+                "created": started,
+                "updated": completed,
+                "run_attempt": r.get("run_attempt"),
                 "wf": r.get("name", ""),
                 "event": r.get("event", ""),
                 "dur": sec_to_min(r.get("attempt_runtime_seconds")),
@@ -1635,11 +1646,13 @@ def build_drilldown_data(repos_data: dict, step_map: dict | None = None, min_min
                         "type": classify_step(s.get("name", ""), step_map),
                     } for s in jsteps],
                 })
+            started, completed = attempt_bounds(r, rjobs)
             out.append({
                 "repo": repo,
                 "author": run_author.get((repo, r["id"], r.get("run_attempt")), ""),
-                "created": r.get("created_at", ""),
-                "updated": r.get("updated_at", ""),
+                "created": started,
+                "updated": completed,
+                "run_attempt": r.get("run_attempt"),
                 "wf": r.get("name", ""),
                 "event": r.get("event", ""),
                 "dur": dur,
@@ -1817,7 +1830,7 @@ function renderPanels(){{
   let h='<div class="repo-panel" id="panel'+ri+'">';
   h+='<h2>'+esc(REPOS[ri])+' CI效率报告</h2>';
   h+=renderStats(REPOS[ri])+renderResourcePool(REPOS[ri]);
-  h+='<div class="table-wrap"><table><thead><tr><th class="toggle"></th><th>代码仓</th><th>提交人</th><th>创建时间</th><th>结束时间</th><th>Workflow</th><th>Attempt耗时(min)</th><th>NPU卡时</th><th>CPU耗时</th><th>状态</th><th>Run URL</th></tr></thead><tbody id="rows'+ri+'"></tbody></table>'
+  h+='<div class="table-wrap"><table><thead><tr><th class="toggle"></th><th>代码仓</th><th>提交人</th><th>Attempt开始</th><th>Attempt完成</th><th>Workflow</th><th>Attempt</th><th>Attempt耗时(min)</th><th>NPU卡时</th><th>CPU耗时</th><th>状态</th><th>Run URL</th></tr></thead><tbody id="rows'+ri+'"></tbody></table>'
   +'<div style="margin:8px 0"><button class="btn-export" onclick="exportCSV('+ri+')">导出 CSV</button></div></div>';
   document.getElementById('panels').innerHTML=h;
   renderRows(ri);
@@ -1850,9 +1863,9 @@ function renderRows(ri){{
   runs.forEach((r,li)=>{{
     h+='<tr class="run-row"><td class="toggle" onclick="toggleRun('+ri+','+li+')"><span class="arrow" id="ar'+ri+'_'+li+'">▶</span></td>'
       +'<td>'+esc(r.repo)+'</td><td>'+(r.author?esc(r.author):'<span class="muted">'+esc(r.event||'-')+'</span>')+'</td>'
-      +'<td>'+esc(r.created)+'</td><td>'+esc(r.updated)+'</td><td>'+esc(r.wf)+'</td><td class="num">'+fmt(r.dur)+'</td><td class="num">'+fmt(r.card_hours)+'</td><td class="num">'+fmt(r.cpu_hours)+'</td>'
+      +'<td>'+esc(r.created)+'</td><td>'+esc(r.updated)+'</td><td>'+esc(r.wf)+'</td><td class="num">'+esc(r.run_attempt==null?'-':r.run_attempt)+'</td><td class="num">'+fmt(r.dur)+'</td><td class="num">'+fmt(r.card_hours)+'</td><td class="num">'+fmt(r.cpu_hours)+'</td>'
       +'<td>'+pill(r.conclusion||r.status)+'</td><td><a href="'+esc(r.url)+'" target="_blank">打开 ↗</a></td></tr>'
-      +'<tr class="detail" id="det'+ri+'_'+li+'"><td colspan="11" id="dc'+ri+'_'+li+'"></td></tr>';
+      +'<tr class="detail" id="det'+ri+'_'+li+'"><td colspan="12" id="dc'+ri+'_'+li+'"></td></tr>';
   }});
   document.getElementById('rows'+ri).innerHTML=h;
 }}
@@ -1865,10 +1878,10 @@ function toggleRun(ri,li){{
 }}
 function renderJobs(ri,li){{
   const r=BY_REPO[ri][li];if(!r.jobs.length)return '<p class="muted">无 job 数据</p>';
-  // 共享时间轴：起=run 触发(created)，止=所有 job 完成(max completed)
+  // 共享时间轴：使用 attempt 端点（r.created/r.updated），缺失时才回退 Job 时间
   const ends=r.jobs.map(j=>j.completed).filter(Boolean).sort();
-  let aStart=r.created||r.jobs.map(j=>j.created).filter(Boolean).sort()[0];
-  let aEnd=ends[ends.length-1]||r.updated||aStart;
+  let aStart=r.created||r.jobs.map(j=>j.started||j.created).filter(Boolean).sort()[0];
+  let aEnd=r.updated||ends[ends.length-1]||aStart;
   const t0=Date.parse(aStart),t1=Date.parse(aEnd),span=(t1-t0)||1;
   // 自适应刻度间隔：≈8-12 根线
   const hrs=span/3600000;
@@ -1945,10 +1958,10 @@ function exportCSV(ri){{
   csv+='P90排队,'+csvCell(s.q_p90)+'\\n';
   csv+='达标率,'+csvCell(s.pass_rate)+'\\n';
   csv+='# run 明细 ('+rows.length+' 条)\\n';
-  csv+='代码仓,提交人,创建时间,结束时间,Workflow,触发事件,耗时(min),NPU卡时,CPU耗时,型号卡数,状态,结论,Run URL\\n';
+  csv+='代码仓,提交人,Attempt开始,Attempt完成,Workflow,Attempt,触发事件,耗时(min),NPU卡时,CPU耗时,型号卡数,状态,结论,Run URL\\n';
   rows.forEach(r=>{{
     const ms=r.card_models?Object.entries(r.card_models).map(([m,c])=>m+'x'+c).join(' '):'';
-    csv+=[r.repo,r.author,r.created,r.updated,r.wf,r.event,r.dur,r.card_hours,r.cpu_hours,ms,r.status,r.conclusion,r.url].map(csvCell).join(',')+'\\n';
+    csv+=[r.repo,r.author,r.created,r.updated,r.wf,r.run_attempt,r.event,r.dur,r.card_hours,r.cpu_hours,ms,r.status,r.conclusion,r.url].map(csvCell).join(',')+'\\n';
   }});
   const blob=new Blob(['\uFEFF'+csv],{{type:'text/csv;charset=utf-8'}});
   const a=document.createElement('a');

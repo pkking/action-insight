@@ -615,6 +615,28 @@ class BuildDrilldownDataTests(unittest.TestCase):
         data = MODULE.build_drilldown_data(self._repos_data(), None, min_minutes=DUR_MIN)
         self.assertEqual([r["dur"] for r in data["runs"]], [120.0, 90.0])
 
+    def test_rerun_drilldown_uses_attempt_bounds_without_idle_gap(self):
+        run = _run(1, "CI", 5358, created="2026-12-01T10:00:00Z")
+        run.update(run_attempt=2, updated_at="2026-12-03T11:29:18Z",
+                   attempt_started_at="2026-12-03T10:00:00Z",
+                   attempt_completed_at="2026-12-03T11:29:18Z",
+                   attempt_runtime_seconds=5358)
+        job = _job(10, 1, "test", 5280)
+        job.update(created_at="2026-12-03T10:00:00Z", started_at="2026-12-03T10:01:00Z",
+                   completed_at="2026-12-03T11:29:00Z")
+        repos = {"o/r": {"runs": [run], "jobs": [job], "steps": [], "pr_metrics": [], "pr_workflows": []}}
+        data = MODULE.build_drilldown_data(repos, None, min_minutes=DUR_MIN)
+        row = data["runs"][0]
+        self.assertEqual(row["run_attempt"], 2)
+        self.assertEqual(row["created"], "2026-12-03T10:00:00Z")
+        self.assertEqual(row["updated"], "2026-12-03T11:29:18Z")
+        self.assertAlmostEqual(row["dur"], 5358 / 60)
+        span_minutes = (MODULE.datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
+                        - MODULE.datetime.fromisoformat(row["created"].replace("Z", "+00:00"))).total_seconds() / 60
+        self.assertAlmostEqual(span_minutes, row["dur"])
+        self.assertEqual(data["all_runs"][0]["run_attempt"], 2)
+        self.assertEqual(data["all_runs"][0]["created"], "2026-12-03T10:00:00Z")
+
     def test_runs_sorted_desc_by_duration(self):
         data = MODULE.build_drilldown_data(self._repos_data(), None, min_minutes=DUR_MIN)
         self.assertEqual(data["runs"][0]["dur"], 120.0)
@@ -778,7 +800,8 @@ class WriteDrilldownHtmlTests(unittest.TestCase):
         # the table headers are present and server-rendered
         self.assertIn("代码仓", html)
         self.assertIn("提交人", html)
-        self.assertIn("结束时间", html)
+        self.assertIn("Attempt开始", html)
+        self.assertIn("Attempt完成", html)
         self.assertIn("Run URL", html)
         self.assertIn("NPU", html)
         self.assertIn("CPU", html)

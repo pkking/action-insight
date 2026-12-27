@@ -7,7 +7,7 @@ description: 使用 Action Insight 本地 PostgreSQL 数据生成 CI 对比、�
 
 生成或修改 Workflow attempt 计时、Job 启动等待或 CI 对比报告前，必须先读仓库的 `docs/adr/048-attempt-level-duration-contract.md`，按其证据和覆盖契约执行。报告主耗时读取 `timing_evidence` version 1 校验后的 `runtime_seconds`；未通过证据校验的值为未知，不得视为零。
 
-唯一的报告出口。只读本地 PostgreSQL 的 `repos`、`runs`、`workflow_attempts`、`workflow_jobs`、`workflow_steps`、`pr_metrics` 与 `pr_workflow_attempts`（attempt 级 PR 链接，rerun 在 PR 计数中可见；run 级 `pr_workflows` 仅在无 attempt 链接时回退）；旧 `jobs`/`steps` 仅作历史回退。Job startup wait 指 job `created_at → started_at`，不以 run 创建时间代替，也不等同于纯调度队列等待。无可信 trigger 的 rerun 不计入 E2E；Workflow Raw 单独提供 attempt start → completion 的运行时长。
+唯一的报告出口。只读本地 PostgreSQL 的 `repos`、`runs`、`workflow_attempts`、`workflow_jobs`、`workflow_steps`、`pr_metrics` 与 `pr_workflow_attempts`（attempt 级 PR 链接，rerun 在 PR 计数中可见；run 级 `pr_workflows` 仅在无 attempt 链接时回退）；旧 `jobs`/`steps` 仅作历史回退。Job startup wait 指 job `created_at → started_at`，不以 run 创建时间代替，也不等同于纯调度队列等待。Attempt 耗时按 ADR-048 使用每次 attempt 的 validated `runtime_seconds`（run_started_at → 有可信证据的完成时间），首跑与重跑均为独立样本；trigger-based Workflow E2E 已废弃。Workflow Raw 保留 attempt 开始/完成时间仅作追溯。
 
 ## 数据不足时
 
