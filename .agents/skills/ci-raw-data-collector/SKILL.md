@@ -53,13 +53,13 @@ export PG_DATABASE_URL='postgresql://action_insight:action_insight@localhost:543
 若 schema 尚未存在（新库或旧库缺少新表/列），使用仓库的幂等 schema 初始化/重放路径。新库由 `docker compose up -d postgres` 首次 initdb 自动挂载执行 `pg/schema.sql`；已有库执行：
 
 ```bash
-psql "$PG_DATABASE_URL" -f pg/schema.sql
+psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql
 ```
 
 宿主机没有 `psql` 时可在容器内重放：
 
 ```bash
-docker compose exec -T postgres psql -U action_insight -d action_insight -f - < pg/schema.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U action_insight -d action_insight -f - < pg/schema.sql
 ```
 
 schema 应用失败时停止，不向空库采集，也不伪造“采集成功”。

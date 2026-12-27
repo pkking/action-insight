@@ -36,7 +36,7 @@
 
 AI 助手在维护 ETL、本地 PostgreSQL 数据或恢复指标时，应优先使用以下本地入口，并遵守成本控制原则：
 
-1.  **Schema 初始化/重放**：`pg/schema.sql` 是唯一 schema 来源，且语句幂等。新库由 `docker compose up -d postgres` 首次 initdb 自动挂载执行；已有库需手工重放：`psql "$PG_DATABASE_URL" -f pg/schema.sql`（`PG_DATABASE_URL` 默认指向本地 compose 的 5433 端口，见 [ADR-040](docs/adr/040-cancel-annotation-collection-and-reclassification.md)）。仓库没有自动迁移命令或 prebuild 迁移。
+1.  **Schema 初始化/重放**：`pg/schema.sql` 是唯一维护中的 schema 来源（`turso/schema.sql` 为历史遗留），且语句幂等。新库由 `docker compose up -d postgres` 首次 initdb 自动挂载执行；已有库需手工重放：`psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql`（`PG_DATABASE_URL` 默认指向本地 compose 的 5433 端口，见 [ADR-040](docs/adr/040-cancel-annotation-collection-and-reclassification.md)）。仓库没有自动迁移命令或 prebuild 迁移。
 2.  **Raw CI 采集**：当 `runs` 或 `jobs` 缺失/过期时，使用 `npx tsx etl/scripts/collect.ts --repo owner/repo`。该脚本只负责抓取 GitHub Actions runs/jobs 并写 PostgreSQL，不再重建 PR metrics。避免无范围、无目的地重复运行，以免浪费 GitHub API 配额。
 3.  **PR 指标重建**：当 raw runs 已存在，但 `pr_metrics` / `pr_workflows` 缺失、落后或部分解析时，优先使用 `npm run rebuild:pr-artifacts -- --repo owner/repo --start-date yyyy-mm-dd --end-date yyyy-mm-dd`。尽量提供日期范围，避免全量扫描。`GITHUB_TOKEN` 可选；没有 token 时只能依赖 run payload 和 `pr_resolution_cache`。
     - **Token 配置**：`rebuild-pr-artifacts.ts` 先读取 per-repo 环境变量 `GITHUB_TOKEN_PER_REPO_<OWNER>_<REPO>`（大写、非字母数字转 `_`），否则在本地 token 通道（`gh-token.txt` / `GITHUB_TOKEN_FILE` → `gh auth token` → `GITHUB_TOKEN`，由 `resolveGitHubTokens()` 解析）间轮询分配。取消 annotation 补采脚本 `etl/scripts/collect-cancel-annotations.ts` 额外支持 `GITHUB_TOKEN_PER_REPO_TRITON_LANG_TRITON_ASCEND` 作为中间 fallback PAT。新增 repo 时需在 GitHub Settings → Secrets 中配置对应的 `<OWNER>_<REPO>` 供 workflow 使用。
@@ -54,7 +54,7 @@ AI 助手在提交变更之前，**必须先在本地跑过与改动相关的 CI
 | `src/**`, `package.json`, 配置 | `npm run lint` + `npm test` | `ci.yml`, `build.yml`, `type-check.yml` |
 | `.github/workflows/**`, `.github/actions/**` | `actionlint`（或 CI 兼容的等价命令） | `actionlint.yml` |
 | `etl/**` | `npm run lint` + ETL validate | `etl-validate.yml` |
-| `pg/schema.sql` | 重放到目标库：`psql "$PG_DATABASE_URL" -f pg/schema.sql`（或由 `docker compose up -d postgres` 首次 initdb 自动执行） | — |
+| `pg/schema.sql` | 重放到目标库：`psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql`（或由 `docker compose up -d postgres` 首次 initdb 自动执行） | — |
 | 文档 / Markdown | `npm run lint`（如有 markdown lint） | `link-check.yml` |
 
 **安装 actionlint**：`bash <(curl https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)`

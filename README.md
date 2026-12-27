@@ -35,11 +35,11 @@ This project uses a local/self-hosted **PostgreSQL** database (via Docker Compos
       └──────────────────────────────────────────────┘
 ```
 
-Collection workflows are defined in `.github/workflows/collect-all-repos.yml` (one job per configured repository plus PR artifact rebuild; its `schedule` cron is commented out and `workflow_dispatch` is active) and `.github/workflows/collect-repo-template.yml` (template for a standalone per-repo workflow).
+Collection workflows are defined in `.github/workflows/collect-all-repos.yml` (per-repo collection jobs for the 7 repositories currently wired into the workflow plus PR artifact rebuild; its `schedule` cron is commented out and `workflow_dispatch` is active) and `.github/workflows/collect-repo-template.yml` (template for a standalone per-repo workflow).
 
 **Required secrets** (configure in repository Settings → Secrets):
 - `<OWNER>_<REPO>` — GitHub token for each repo's collection job (uppercase, hyphens → underscores; e.g. `VLLM_PROJECT_VLLM_ASCEND`). `collect-all-repos.yml` also passes these as `GITHUB_TOKEN_PER_REPO_<OWNER>_<REPO>` to the PR artifact rebuild job.
-- `PG_DATABASE_URL` — PostgreSQL connection string used by collection/rebuild workflows and the app/ETL.
+- `PG_DATABASE_URL` — PostgreSQL connection string used by collection/rebuild workflows; the Docker Compose app service sets it in `docker-compose.yml`.
 
 ## Getting Started
 
@@ -58,7 +58,7 @@ Open [http://localhost:3000](http://localhost:3000).
 
 Actual workflow files are `.github/workflows/collect-all-repos.yml` and `.github/workflows/collect-repo-template.yml`.
 
-- `collect-all-repos.yml` defines per-repo collection jobs for the configured repositories and a PR artifact rebuild job. Its hourly `schedule` cron is commented out; it runs via manual `workflow_dispatch`.
+- `collect-all-repos.yml` defines per-repo collection jobs for the 7 repositories currently wired into the workflow and a PR artifact rebuild job. Its hourly `schedule` cron is commented out; it runs via manual `workflow_dispatch`.
 - `collect-repo-template.yml` is the template for a standalone per-repo workflow (replace `{{OWNER}}`, `{{REPO}}`, `{{REPO_SLUG}}`, and `{{TOKEN_SECRET_NAME}}`).
 
 ### Default collection behavior
@@ -69,8 +69,8 @@ Collection order is **newest-first by default** (`--reverse` is the default); pa
 - Progress is persisted in the PostgreSQL `collection_state` table through `backfill_cursor`.
 - If history is already complete, normal incremental collection continues.
 - Runs with cached jobs in PostgreSQL skip the per-run jobs API call; missing jobs are refetched even when the run row already exists.
-- Raw collection only writes workflow runs and jobs. PR artifact rebuilding is a separate step that reads existing PostgreSQL `runs` rows and writes `pr_metrics` and `pr_workflows`.
-- PR artifact rebuilding resolves missing run-to-PR links from, in order: run payload refs, PostgreSQL's `pr_resolution_cache`, the commits API, and a small Search API fallback. Set `PR_ARTIFACT_SEARCH_RESOLUTION_LIMIT` to tune the fallback budget; the default is `5`.
+- Raw collection persists workflow runs plus attempt-scoped `workflow_attempts`, `workflow_jobs`, `workflow_steps`, and collection state. PR artifact rebuilding is a separate step that reads existing PostgreSQL `runs` rows and writes `pr_metrics`, `pr_workflows`, and `pr_workflow_attempts`.
+- PR artifact rebuilding resolves missing run-to-PR links from, in order: run payload refs, PostgreSQL's `pr_resolution_cache`, the commits API, and a small Search API fallback. Set `PR_ARTIFACT_SEARCH_RESOLUTION_LIMIT` to tune the fallback budget; the default is `20`.
 
 ### Run a workflow manually
 
@@ -89,9 +89,10 @@ To rebuild PR metrics from already-collected raw runs, use **Actions** → **Reb
 
 ```bash
 docker compose up -d postgres
+export PG_DATABASE_URL="${PG_DATABASE_URL:-postgresql://action_insight:action_insight@localhost:5433/action_insight}"
 # Fresh volumes apply pg/schema.sql automatically via docker-entrypoint-initdb.d.
 # Existing databases replay the idempotent schema:
-psql "$PG_DATABASE_URL" -f pg/schema.sql
+psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql
 
 npm install
 npm run dev
@@ -135,7 +136,7 @@ Use these scripts for local recovery, backfills, and validation:
 
 | Tool | Use when | Command |
 | --- | --- | --- |
-| Schema init/replay | Schema changed, a fresh database is being prepared, or an existing database needs the latest tables/columns. | Fresh DB: `docker compose up -d postgres` (auto initdb). Existing DB: `psql "$PG_DATABASE_URL" -f pg/schema.sql` |
+| Schema init/replay | Schema changed, a fresh database is being prepared, or an existing database needs the latest tables/columns. | Fresh DB: `docker compose up -d postgres` (auto initdb). Existing DB: `psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql` |
 | Raw CI collection | `runs` or `jobs` are stale or missing. This fetches GitHub Actions runs/jobs and writes raw records only. | `GITHUB_TOKEN=... PG_DATABASE_URL=... npx tsx etl/scripts/collect.ts --repo owner/repo` |
 | PR artifact rebuild | Raw runs already exist but PR metrics are stale, missing, or partially resolved. Prefer a bounded date range. | `GITHUB_TOKEN=... PG_DATABASE_URL=... npm run rebuild:pr-artifacts -- --repo owner/repo --start-date yyyy-mm-dd --end-date yyyy-mm-dd` |
 | Legacy PR rebuild entry | Existing local notes still reference the old filename. It delegates to the new rebuild script. | `npx tsx etl/scripts/rebuild-pr-artifacts-local.ts --repo owner/repo` |
@@ -162,7 +163,7 @@ This starts:
 - `postgres` — PostgreSQL 16 on host port 5433 with the `pgdata` volume; fresh volumes apply `pg/schema.sql` via `docker-entrypoint-initdb.d`
 - `app` — Next.js standalone container on [http://localhost:3000](http://localhost:3000), connected with `PG_DATABASE_URL=postgresql://action_insight:action_insight@postgres:5432/action_insight`
 
-Optional `GITHUB_TOKEN` from the environment is passed through to the `app` service. Existing database volumes do not re-run initdb, so replay schema changes with `psql "$PG_DATABASE_URL" -f pg/schema.sql`.
+Optional `GITHUB_TOKEN` from the environment is passed through to the `app` service. Existing database volumes do not re-run initdb, so replay schema changes with `psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql`.
 
 ## Database Schema
 
@@ -177,8 +178,8 @@ Data is stored in PostgreSQL. The schema source is `pg/schema.sql` (mounted into
 - **collection_state** — Per-repo collection state (backfill cursor, history completion, latest date)
 - **run_list_validators** — Durable ETag validators for recent tracked-workflow run lists
 - **test_case_stats** — Per-repo test case counts by date window
-- **workflow_attempts** — Attempt-scoped workflow executions keyed by `run_id` + `run_attempt` (reruns are separate attempts); includes `timing_evidence JSONB` (ADR-043 verified duration evidence) and ADR-040 cancel-annotation evidence columns
-- **workflow_jobs** — Attempt-scoped jobs keyed by `run_id` + `run_attempt` + `job_id`; includes `timing_evidence JSONB` (ADR-043 verified duration evidence)
+- **workflow_attempts** — Attempt-scoped workflow executions keyed by `run_id` + `run_attempt` (reruns are separate attempts); includes `timing_evidence JSONB` (ADR-048 verified duration evidence) and ADR-040 cancel-annotation evidence columns
+- **workflow_jobs** — Attempt-scoped jobs keyed by `run_id` + `run_attempt` + `job_id`; includes `timing_evidence JSONB` (ADR-048 verified duration evidence)
 - **workflow_steps** — Attempt-scoped steps keyed by `run_id` + `run_attempt` + `job_id` + `step_number`
 - **pr_workflow_attempts** — Attempt-level links between PR metrics and workflow attempts (`pr_workflows` remains for compatibility)
 
@@ -187,13 +188,13 @@ Data is stored in PostgreSQL. The schema source is `pg/schema.sql` (mounted into
 Docker Compose mounts `pg/schema.sql` into `docker-entrypoint-initdb.d/01-schema.sql`, so fresh `pgdata` volumes get the full schema on first start. There is no automatic migration command or prebuild migration step. For an existing database, replay the idempotent schema file:
 
 ```bash
-psql "$PG_DATABASE_URL" -f pg/schema.sql
+psql "$PG_DATABASE_URL" -v ON_ERROR_STOP=1 -f pg/schema.sql
 ```
 
 Inside Docker (when `psql` is not installed on the host):
 
 ```bash
-docker compose exec -T postgres psql -U action_insight -d action_insight -f - < pg/schema.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U action_insight -d action_insight -f - < pg/schema.sql
 ```
 
 All statements use `IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`, so replaying against a live database is safe (see ADR-040).
