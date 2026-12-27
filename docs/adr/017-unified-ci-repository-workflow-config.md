@@ -12,6 +12,8 @@ Tracked repositories and workflow files were declared in `etl/repos.yaml`, while
 
 Use `etl/repos.yaml` as the single source of truth for repository and workflow inventory. Existing `file` entries remain the stable collection identity. Optional `report_name`, `comparison_name`, `static_resources`, and repository-level `comparison_group` fields carry reporting metadata. Only workflows with `report_name` appear in default efficiency reports; all configured workflows remain eligible for collection. Report defaults and `resource_pools` also live in this file.
 
+A workflow entry with `comparison_name: Nightly` identifies a Nightly-configured file, not a filename or display-name pattern. Reports split its schedule attempts from other event cohorts as specified in [ADR-043](043-workflow-attempt-trigger-evidence.md#覆盖与比较); the event is not timing evidence. Other workflows retain all-event scope. This prevents mixed PR and scheduled populations from distorting Nightly comparisons while preserving their individual samples.
+
 The efficiency report reads this unified schema directly. `config/drilldown-workflows.yaml` remains separate because it is a deliberate restricted report allowlist, not a second inventory. The old `.github-ci-efficiency.yaml` is removed after migration.
 
 ## Consequences and trade-offs

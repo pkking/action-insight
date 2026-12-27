@@ -231,6 +231,23 @@ def parse_config(path: str) -> dict[str, list[str]]:
     }
 
 
+def workflow_group_key(run: dict, repo: str = "", workflows: list[dict] | None = None) -> tuple:
+    """Stable file identity and event cohort; names never imply Nightly."""
+    filename = run.get("workflow_file") or Path(run.get("workflow_path") or "").name or ""
+    entry = next((w for w in (workflows or []) if filename and w.get("file") == filename), None)
+    name = (entry or {}).get("name") or run.get("name") or filename or "未知"
+    event = run.get("event") or "未知"
+    nightly = bool(entry and entry.get("comparison_name") == "Nightly")
+    scope = (f"历史记录（{event}）" if run.get("timing_source") == "parent_fallback" else event) if nightly else "全部触发"
+    return repo, filename, name, scope
+
+
+def cohort_label(scope: str) -> str:
+    if scope == "全部触发" or scope.startswith("历史记录"):
+        return scope
+    return "定时 Nightly" if scope == "schedule" else f"其他触发（{scope}）"
+
+
 def normalize_configured_workflows(runs: list[dict], workflows: list[dict]) -> None:
     """用稳定 workflow_file 修正动态 run-name，供统计按 workflow 聚合。"""
     names_by_file = {w["file"]: w["name"] for w in workflows if w.get("file")}
@@ -276,7 +293,7 @@ def fetch_runs(client: PostgresClient, repo_ids: list[int], date_from: str, date
         f"wa.run_attempt, wa.run_started_at AS attempt_started_at, wa.completed_at AS attempt_completed_at, "
         f"to_jsonb(wa)->'timing_evidence' AS timing_evidence, "
         f"CASE WHEN wa.run_id IS NULL THEN 'parent_fallback' ELSE 'attempt' END AS timing_source, "
-        f"r.date, r.workflow_file "
+        f"r.date, COALESCE(NULLIF(wa.workflow_file, ''), NULLIF(r.workflow_file, ''), NULLIF(regexp_replace(r.workflow_path, '^.*/', ''), '')) AS workflow_file "
         f"FROM runs r "
         f"LEFT JOIN workflow_attempts wa ON wa.run_id = r.id "
         f"WHERE r.repo_id IN ({repo_id_list}) "
@@ -869,12 +886,12 @@ def is_orchestration_workflow(execution_runs, job_keys):
     return len(execution_runs) * 2 < len(job_keys)
 
 
-def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
+def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0, repo="", workflows=None):
     # Fix 1.1: 拆分 run-level 和 job-level 聚合，避免运行次数/E2E 被 job 数量污染
     run_map = {(r["id"], r.get("run_attempt")): r for r in runs}
     wf_groups = defaultdict(lambda: {
         "durations": [], "runtimes": [], "total": 0, "below_threshold": 0, "unknown": 0,
-        "queues": [], "events": defaultdict(int), "created_ats": []
+        "queues": [], "events": defaultdict(int), "created_ats": {}
     })
 
     selected_runs = [r for r in runs if not success_only or r.get("conclusion") == "success"]
@@ -886,8 +903,9 @@ def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
         # success_only: 只统计 success run 的耗时（ADR-005）
         if success_only and run.get("conclusion") != "success":
             continue
-        wf = run["name"]
+        wf = workflow_group_key(run, repo, workflows)
         group = wf_groups[wf]
+        group.setdefault("conclusions", defaultdict(int))[run.get("conclusion") or "unknown"] += 1
         group["total"] += 1
         group["execution"] = group.get("execution", 0) + ((run["id"], run.get("run_attempt")) in execution_keys)
         group["with_jobs"] = group.get("with_jobs", 0) + ((run["id"], run.get("run_attempt")) in job_keys)
@@ -897,51 +915,57 @@ def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
         dur = sec_to_min(run.get("duration_seconds"))
         if dur is None:
             group["unknown"] += 1
-        elif min_duration > 0 and dur <= min_duration:
+        elif min_duration > 0 and dur < min_duration:
             group["below_threshold"] += 1
         else:
             group["durations"].append(dur)
-        wf_groups[wf]["events"][run.get("event", "unknown")] += 1
+        wf_groups[wf]["events"][run.get("event") or "unknown"] += 1
         if run.get("created_at"):
-            wf_groups[wf]["created_ats"].append(run["created_at"])
+            wf_groups[wf]["created_ats"][run["id"]] = run["created_at"]
 
     # 2. Job-level: queue duration only
     for j in jobs:
         run = run_map.get((j["run_id"], j.get("run_attempt")))
-        if not run:
+        if not run or (success_only and run.get("conclusion") != "success"):
             continue
+        group = wf_groups[workflow_group_key(run, repo, workflows)]
+        group["eligible_queues"] = group.get("eligible_queues", 0) + 1
         q_dur = _calc_queue_min(j, run)
         if q_dur is not None:
-            wf_groups[run["name"]]["queues"].append(q_dur)
+            group["queues"].append(q_dur)
 
+    for entry in workflows or []:
+        if entry.get("comparison_name") == "Nightly" and entry.get("file"):
+            wf_groups[workflow_group_key({"workflow_file": entry["file"], "event": "schedule"}, repo, workflows)]
     rows = []
     for wf, data in sorted(wf_groups.items(), key=lambda x: -len(x[1]["durations"])):
         durs = data["durations"]
         queues = data["queues"]
-        dominant = max(data["events"], key=data["events"].get) if data["events"] else "unknown"
 
         # Fix 4.2: 调度周期 = 相邻 run 时间间隔的平均值，而非 duration 极差
-        schedule_cycle = 0
+        schedule_cycle = None
         created_ats = data["created_ats"]
         if len(created_ats) >= 2:
             try:
                 sorted_times = sorted(
                     datetime.fromisoformat(t.replace("Z", "+00:00"))
-                    for t in created_ats if t
+                    for t in created_ats.values() if t
                 )
                 intervals = [
                     (sorted_times[i + 1] - sorted_times[i]).total_seconds() / 60
                     for i in range(len(sorted_times) - 1)
                 ]
-                schedule_cycle = round(sum(intervals) / len(intervals), 3) if intervals else 0
+                schedule_cycle = round(sum(intervals) / len(intervals), 3) if intervals else None
             except (ValueError, TypeError):
-                schedule_cycle = 0
+                schedule_cycle = None
 
         rows.append({
-            "工作流": wf,
-            "触发类型": dominant,
+            "工作流": wf[2], "工作流文件": wf[1], "统计范围": cohort_label(wf[3]),
+            "触发类型": "；".join(f"{k}: {v}" for k, v in sorted(data["events"].items())) if wf[3] == "全部触发" else (wf[3][5:-1] if wf[3].startswith("历史记录（") else wf[3]),
+            "结论分布": "；".join(f"{k}: {v}" for k, v in sorted(data.get("conclusions", {}).items())),
             "运行次数": data["total"],
-            "编排型Workflow(是/否)": "是" if data.get("execution", 0) * 2 < data.get("with_jobs", data["total"]) else "否",
+            "编排型Workflow(是/否)": (None if not data.get("with_jobs") else
+                                    "是" if data.get("execution", 0) * 2 < data["with_jobs"] else "否"),
             "执行Attempt覆盖": f"{data.get('execution', 0)}/{data['total']}",
             "E2E覆盖": f"{len(durs)}/{data['total']}",
             "Runtime覆盖": f"{len(data['runtimes'])}/{data['total']}",
@@ -950,7 +974,8 @@ def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
             "平均E2E(分钟)": safe_div(sum(durs), len(durs)) if durs else None,
             "P50 E2E(分钟)": percentile(durs, 0.5),
             "P90 E2E(分钟)": percentile(durs, 0.9),
-            "平均排队(分钟)": safe_div(sum(queues), len(queues)),
+            "平均排队(分钟)": safe_div(sum(queues), len(queues)) if queues else None,
+            "排队覆盖": f"{len(queues)}/{data.get('eligible_queues', 0)}",
             "P50 排队(分钟)": percentile(queues, 0.5),
             "P90 排队(分钟)": percentile(queues, 0.9),
             "调度周期(分钟)": schedule_cycle,
@@ -958,7 +983,7 @@ def analyze_workflow_stats(runs, jobs, success_only=False, min_duration=0):
     return rows
 
 
-def analyze_job_stats(runs, jobs, success_only=False, min_duration=0):
+def analyze_job_stats(runs, jobs, success_only=False, min_duration=0, repo="", workflows=None):
     run_map = {(r["id"], r.get("run_attempt")): r for r in runs}
     groups = defaultdict(lambda: {"durations": [], "queues": [], "total": 0})
 
@@ -970,7 +995,7 @@ def analyze_job_stats(runs, jobs, success_only=False, min_duration=0):
         if not run:
             continue
         res_type = _infer_resource_type(j["name"])
-        key = (f"{run['name']} / {j['name']}", res_type)
+        key = (workflow_group_key(run, repo, workflows), j["name"], res_type)
         groups[key]["total"] += 1
         d = sec_to_min(j.get("duration_seconds"))
         # min_duration: 排除耗时过短的样本，避免 0min job 污染统计
@@ -981,18 +1006,20 @@ def analyze_job_stats(runs, jobs, success_only=False, min_duration=0):
             groups[key]["queues"].append(q)
 
     rows = []
-    for (wf_job, res), data in sorted(groups.items(), key=lambda x: -len(x[1]["durations"])):
+    for (wf, job_name, res), data in sorted(groups.items(), key=lambda x: -len(x[1]["durations"])):
         durs = data["durations"]
         queues = data["queues"]
         rows.append({
-            "工作流/任务": wf_job,
+            "工作流/任务": f"{wf[2]} / {job_name}",
+            "工作流文件": wf[1], "统计范围": cohort_label(wf[3]), "触发类型": wf[3],
             "资源类型": res,
             "执行次数": data["total"],
             "耗时覆盖": f"{len(durs)}/{data['total']}",
             "平均E2E(分钟)": safe_div(sum(durs), len(durs)) if durs else None,
             "P50 E2E(分钟)": percentile(durs, 0.5),
             "P90 E2E(分钟)": percentile(durs, 0.9),
-            "平均排队(分钟)": safe_div(sum(queues), len(queues)),
+            "平均排队(分钟)": safe_div(sum(queues), len(queues)) if queues else None,
+            "排队覆盖": f"{len(queues)}/{data['total']}",
             "P50 排队(分钟)": percentile(queues, 0.5),
             "P90 排队(分钟)": percentile(queues, 0.9),
         })
@@ -1213,7 +1240,7 @@ def build_pr_details(pr_metrics, pr_workflows, runs, jobs, steps):
     return all_rows
 
 
-def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
+def analyze_comparison(repos_data: dict[str, dict], configured_entries=None) -> list[dict]:
     rows = []
     for repo_name, data in repos_data.items():
         runs = data.get("runs", [])
@@ -1236,8 +1263,10 @@ def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
         ci_durations = [float(pm["ci_duration_seconds"]) / 60.0 for pm in pr_metrics if pm.get("ci_duration_seconds") is not None]
 
         events = defaultdict(int)
+        cohorts = defaultdict(int)
         for r in runs:
             events[r.get("event") or "unknown"] += 1
+            cohorts[workflow_group_key(r, repo_name, (configured_entries or {}).get(repo_name, []))] += 1
 
         first_attempts = sum(1 for r in runs if r.get("run_attempt") == 1)
         rerun_attempts = sum(1 for r in runs if r.get("run_attempt") is not None and r["run_attempt"] > 1)
@@ -1254,6 +1283,8 @@ def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
 
         rows.append({
             "仓库": repo_name,
+            "统计范围": "全部触发",
+            "Workflow cohort 分布": "；".join(f"{file} / {name} / {cohort_label(scope)}: {count}" for (_, file, name, scope), count in sorted(cohorts.items())),
             "总 Run 数": len(runs),
             "首跑/重跑/未知构成": f"{first_attempts}/{rerun_attempts}/{unknown_attempts}",
             "有Job执行的Run数": len(executed_runs),
@@ -1288,6 +1319,7 @@ def analyze_comparison(repos_data: dict[str, dict]) -> list[dict]:
             "已合并 PR": merged_prs,
             "平均 CI 时长(分钟)": safe_div(sum(ci_durations), len(ci_durations)) if ci_durations else None,
             "主要触发类型": max(events, key=events.get) if events else "N/A",
+            "仓库全部工作流触发类型分布": "；".join(f"{event}: {count}" for event, count in sorted(events.items())),
         })
     return rows
 
@@ -1432,18 +1464,18 @@ def generate_top_issues(runs, jobs, steps, step_map, min_duration=0):
 
 
 def write_html_report(filepath, repo, date_from, date_to, runs, jobs, steps,
-                      step_map, success_only, min_duration, api_info):
+                      step_map, success_only, min_duration, api_info, workflows=None):
     """输出 HTML 洞察报告：Top 问题 + 汇总卡片 + 统计表（ADR-005）。"""
     import html as html_lib
     top_issues = generate_top_issues(runs, jobs, steps, step_map, min_duration=min_duration)
-    job_rows = analyze_job_stats(runs, jobs, success_only=success_only, min_duration=min_duration)
+    job_rows = analyze_job_stats(runs, jobs, success_only=success_only, min_duration=min_duration, repo=repo, workflows=workflows)
     step_rows = analyze_step_stats(steps, step_map, success_only=success_only, min_duration=min_duration)
 
     # run 级汇总（success only）
     run_durs = [sec_to_min(r.get("duration_seconds")) for r in runs
                 if r.get("conclusion") == "success" and sec_to_min(r.get("duration_seconds"))]
     if min_duration > 0:
-        run_durs = [d for d in run_durs if d > min_duration]
+        run_durs = [d for d in run_durs if d >= min_duration]
 
     def _fmt(v):
         return f"{v:.1f}" if isinstance(v, float) else str(v) if v is not None else "-"
@@ -1511,7 +1543,7 @@ def write_html_report(filepath, repo, date_from, date_to, runs, jobs, steps,
   .muted {{ color: #6b7280; font-size: 13px; }}
   .filter {{ background: #e6f4ea; padding: 8px 14px; border-radius: 4px; display: inline-block; margin-bottom: 16px; }}
 </style></head><body>
-<h1>CI 耗时分析报告</h1>
+<h1>CI 耗时分析报告（全部触发）</h1>
 <div class="meta">仓库：<b>{html_lib.escape(repo)}</b> ｜ 时间范围：{html_lib.escape(date_from)} ~ {html_lib.escape(date_to)}</div>
 <div class="filter">过滤：success={'on' if success_only else 'off'} min-duration={min_duration}min</div>
 {cards}
@@ -1771,7 +1803,7 @@ def write_drilldown_html(filepath, repos_data, date_from, date_to, step_map, api
   .btn-export {{ cursor: pointer; background: #4472C4; color: #fff; border: none; border-radius: 4px; padding: 6px 16px; font-size: 13px; font-weight: 600; }}
   .btn-export:hover {{ background: #2c5cc5; }}
 </style></head><body>
-<h1>CI 效率报告</h1>
+<h1>CI 效率报告</h1><div>统计范围：全部触发</div>
 <div class="meta">时间范围：<b>{date_from} ~ {date_to}</b> ｜ E2E &gt;{min_minutes}min 或 E2E 未知 ｜ 显示 <b>{n}</b> 个 run</div>
 <div class="legend"><span><i style="background:#f0a33a"></i>排队</span><span><i style="background:#4472C4"></i>运行</span><span style="color:#9ca3af">点 job 展开 step</span></div>
 <div class="tabs" id="tabs"></div>
@@ -2025,6 +2057,7 @@ def build_overview(overview_data: list[dict]) -> list[dict]:
             "仓库": d["repo"],
             "Workflow": d.get("workflow_file", ""),
             "Workflow显示名": d.get("workflow_name", ""),
+            "工作流文件": d.get("workflow_file", ""), "统计范围": d.get("scope", "全部触发"), "触发类型": d.get("event", "全部触发"),
             "资源需求": d.get("resource_requirement", "未识别"),
             "总Run数": d.get("total_run_count", len(durs)),
             "成功Run数": d.get("success_run_count", len(durs)),
@@ -2034,6 +2067,7 @@ def build_overview(overview_data: list[dict]) -> list[dict]:
             "E2E P50(分钟)": percentile(durs, 0.5),
             "E2E 平均(分钟)": safe_div(sum(durs), len(durs)) if durs else None,
             "E2E P90(分钟)": percentile(durs, 0.9),
+            "排队覆盖率": f"{len(queues)}/{d.get('success_job_count', 0)}",
             "排队 P50(分钟)": percentile(queues, 0.5),
             "排队 平均(分钟)": safe_div(sum(queues), len(queues)) if queues else None,
             "排队 P90(分钟)": percentile(queues, 0.9),
@@ -2061,11 +2095,12 @@ def _management_metrics_rows(pr_count: int, e2e_samples: list[float], job_raw: l
     Workflow E2E 达标率/分布按 run 计数（成功且达到有效阈值的 Run，ADR-013 修订）；
     排队/执行保持 job 级口径（ADR-009）。
     """
-    queues = [row["queue_minutes"] for row in job_raw if row.get("queue_minutes") is not None]
-    executions = [row["execution_minutes"] for row in job_raw if row.get("execution_minutes") is not None]
+    linked_jobs = [row for row in job_raw if row.get("关联状态") == "matched"]
+    queues = [row["queue_minutes"] for row in linked_jobs if row.get("queue_minutes") is not None]
+    executions = [row["execution_minutes"] for row in linked_jobs if row.get("execution_minutes") is not None]
     sla = round(sum(1 for value in e2e_samples if value < 60) / len(e2e_samples) * 100, 1) if e2e_samples else None
     severe = next((bucket for bucket in distribution if bucket["bucket"] == ">240m"), None)
-    severe_pct = severe["percentage"] if severe else 0.0
+    severe_pct = severe["percentage"] if severe and severe.get("percentage") is not None else None
     q_p90, e_p90 = percentile(queues, 0.9), percentile(executions, 0.9)
 
     def cell(value, reason):
@@ -2080,14 +2115,15 @@ def _management_metrics_rows(pr_count: int, e2e_samples: list[float], job_raw: l
         {"指标": "Workflow E2E P90(分钟)", **cell(percentile(e2e_samples, 0.9), "窗口内无成功 Run 样本")},
         {"指标": "排队 P90(分钟)", **cell(q_p90, "窗口内无可用 Job 排队样本")},
         {"指标": "执行 P90(分钟)", **cell(e_p90, "窗口内无可用 Job 执行样本")},
-        {"指标": ">240m 长尾占比(%)", "数值": severe_pct, "说明": "按成功 Run 计数"},
+        {"指标": ">240m 长尾占比(%)", "数值": severe_pct if severe_pct is not None else "",
+         "说明": "按成功 Run 计数" if severe_pct is not None else "窗口内无有效成功 Run 样本，占比不计算"},
     ]
 
     if sla is None:
         health, health_note = "无法判定", "窗口内无 PR E2E 样本"
-    elif sla >= 80 and severe_pct <= 5:
+    elif sla >= 80 and severe_pct is not None and severe_pct <= 5:
         health, health_note = "达标", ""
-    elif sla < 50 or severe_pct >= 10:
+    elif sla < 50 or (severe_pct is not None and severe_pct >= 10):
         health, health_note = "长尾严重", ""
     else:
         health, health_note = "不达标", ""
@@ -2100,7 +2136,7 @@ def _management_metrics_rows(pr_count: int, e2e_samples: list[float], job_raw: l
     anomalies = []
     if sla is not None and sla < 80:
         anomalies.append(f"Workflow E2E 达标率仅 {sla}%，低于 60 分钟目标")
-    if severe_pct >= 10:
+    if severe_pct is not None and severe_pct >= 10:
         anomalies.append(f">240 分钟长尾占比达到 {severe_pct}%，长尾问题明显")
     if q_p90 is not None and q_p90 >= 30:
         anomalies.append(f"排队耗时 P90 为 {q_p90} 分钟，runner 等待已影响体验")
@@ -2108,8 +2144,8 @@ def _management_metrics_rows(pr_count: int, e2e_samples: list[float], job_raw: l
         anomalies.append(f"CI 执行时长 P90 为 {e_p90} 分钟，主要瓶颈仍在执行阶段")
     rows.extend({"指标": "异常", "数值": "", "说明": finding} for finding in anomalies)
 
-    rows.extend({"指标": f"Workflow E2E分布 {bucket['bucket']}", "数值": bucket["run_count"],
-                 "说明": f"{bucket['percentage']}%"} for bucket in distribution)
+    rows.extend({"指标": f"全部触发 Workflow E2E分布 {bucket['bucket']}", "数值": bucket["run_count"],
+                 "说明": f"{bucket['percentage']}%" if bucket["percentage"] is not None else ""} for bucket in distribution)
     return rows
 
 
@@ -2129,23 +2165,31 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
             if entry.get("name") and entry.get("static_resources")
         }
         pr_by_run = _report_pr_by_run(data)
+        matched_jobs, matched_steps = set(), set()
         jobs_by_run, steps_by_job = defaultdict(list), defaultdict(list)
-        for job in data.get("jobs", []):
+        raw_jobs = data.get("raw_jobs", data.get("jobs", []))
+        raw_steps = data.get("raw_steps", data.get("steps", []))
+        linked_job_ids = {id(job) for job in data.get("jobs", [])} if "raw_jobs" in data else None
+        linked_step_ids = {id(step) for step in data.get("steps", [])} if "raw_steps" in data else None
+        for job in raw_jobs:
             jobs_by_run[(job["run_id"], job.get("run_attempt"))].append(job)
-        for step in data.get("steps", []):
+        for step in raw_steps:
             steps_by_job[(step.get("run_id"), step.get("run_attempt"), step["job_id"])].append(step)
 
         for run in data.get("runs", []):
             key = (run["id"], run.get("run_attempt"))
+            _, workflow_file, workflow_name, scope = workflow_group_key(run, repo, configured_entries.get(repo, []))
             pr = pr_by_run.get(key, {})
             jobs = jobs_by_run.get(key, [])
+            if linked_job_ids is not None:
+                jobs = [job for job in jobs if id(job) in linked_job_ids]
             queues = [_calc_queue_min(job, run) for job in jobs]
             queues = [value for value in queues if value is not None]
             workflow_raw.append({
                 "repository": repo, "pr_number": pr.get("pr_number"), "pr_title": pr.get("title", ""),
                 "pr_url": pr.get("html_url", ""), "pr_created_at": pr.get("created_at", ""),
                 "pr_merged_at": pr.get("merged_at", ""), "workflow_run_id": run["id"],
-                "workflow_name": run.get("name", ""), "workflow_status": run.get("status", ""),
+                "workflow_name": workflow_name, "workflow_file": workflow_file, "scope": cohort_label(scope), "workflow_status": run.get("status", ""),
                 "workflow_conclusion": run.get("conclusion", ""), "branch": run.get("head_branch", ""),
                 "head_sha": run.get("head_sha", ""), "event": run.get("event", ""),
                 "created_at": run.get("created_at", ""), "completed_at": run.get("updated_at", ""),
@@ -2158,11 +2202,13 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
                 "max_job_queue_minutes": max(queues) if queues else None, "workflow_url": run.get("html_url", ""),
             })
             for job in jobs:
+                matched_jobs.add(id(job))
                 queue = _calc_queue_min(job, run)
                 job_raw.append({
+                    "关联状态": "matched",
                     "repository": repo, "pr_number": pr.get("pr_number"), "pr_title": pr.get("title", ""),
                     "pr_url": pr.get("html_url", ""), "workflow_run_id": run["id"],
-                    "workflow_name": run.get("name", ""), "run_attempt": run.get("run_attempt"), "branch": run.get("head_branch", ""),
+                    "workflow_name": workflow_name, "workflow_file": workflow_file, "scope": cohort_label(scope), "run_attempt": run.get("run_attempt"), "branch": run.get("head_branch", ""),
                     "head_sha": run.get("head_sha", ""), "event": run.get("event", ""), "job_id": job["id"],
                     "job_name": job.get("name", ""), "job_status": job.get("status", ""),
                     "job_conclusion": job.get("conclusion", ""), "runner_labels": ", ".join(job.get("labels", [])),
@@ -2174,12 +2220,14 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
                     "html_url": job.get("html_url", ""),
                 })
                 matching_steps = steps_by_job.get((run["id"], run.get("run_attempt"), job["id"]), [])
-                if run.get("run_attempt") is None:
-                    matching_steps = matching_steps + steps_by_job.get((None, None, job["id"]), [])
+                if linked_step_ids is not None:
+                    matching_steps = [step for step in matching_steps if id(step) in linked_step_ids]
                 for index, step in enumerate(matching_steps, 1):
+                    matched_steps.add(id(step))
                     step_raw.append({
+                        "关联状态": "matched",
                         "repository": repo, "pr_number": pr.get("pr_number"), "workflow_run_id": run["id"],
-                        "workflow_name": run.get("name", ""), "run_attempt": run.get("run_attempt"), "job_id": job["id"], "job_name": job.get("name", ""),
+                        "workflow_name": workflow_name, "workflow_file": workflow_file, "scope": cohort_label(scope), "event": run.get("event", ""), "run_attempt": run.get("run_attempt"), "job_id": job["id"], "job_name": job.get("name", ""),
                         "step_number": step.get("number"), "step_name": step.get("name", ""),
                         "step_status": step.get("status", ""), "step_conclusion": step.get("conclusion", ""),
                         "started_at": step.get("started_at", ""), "completed_at": step.get("completed_at", ""),
@@ -2187,33 +2235,65 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
                         "step_timing_missing": step.get("duration_seconds") is None,
                     })
 
+        for job in raw_jobs:
+            if id(job) not in matched_jobs:
+                job_raw.append({"关联状态": "unmatched_parent_only", "repository": repo,
+                                "workflow_run_id": job.get("run_id"), "run_attempt": job.get("run_attempt"),
+                                "job_id": job.get("id"), "job_name": job.get("name", ""),
+                                "job_status": job.get("status", ""), "job_conclusion": job.get("conclusion", ""),
+                                "runner_labels": ", ".join(job.get("labels") or []),
+                                "created_at": job.get("created_at"), "started_at": job.get("started_at"),
+                                "completed_at": job.get("completed_at"), "queue_minutes": _calc_queue_min(job, {}),
+                                "execution_minutes": sec_to_min(job.get("duration_seconds")), "html_url": job.get("html_url", "")})
+        for step in raw_steps:
+            if id(step) not in matched_steps:
+                step_raw.append({"关联状态": "unmatched_parent_only", "repository": repo,
+                                 "workflow_run_id": step.get("run_id"), "run_attempt": step.get("run_attempt"),
+                                 "job_id": step.get("job_id"), "step_number": step.get("number"),
+                                 "step_name": step.get("name", ""), "step_status": step.get("status", ""),
+                                 "step_conclusion": step.get("conclusion", ""), "started_at": step.get("started_at"),
+                                 "completed_at": step.get("completed_at"), "execution_minutes": sec_to_min(step.get("duration_seconds")),
+                                 "step_timing_missing": step.get("duration_seconds") is None})
+
+    # Excel derives headers from the first row; preserve every raw field even if the first row is unmatched.
+    for rows in (job_raw, step_raw):
+        keys = list(dict.fromkeys(key for row in rows for key in row))
+        for row in rows:
+            for key in keys:
+                row.setdefault(key, None)
+
     def rank(rows, keys, value_key):
         grouped = defaultdict(list)
         for row in rows:
-            value = row.get(value_key)
-            if value is not None:
-                grouped[tuple(row.get(key, "") for key in keys)].append(value)
-        return [
-            dict(zip(keys, key)) | {"run_count": len(values), "max_runtime_minutes": round(max(values), 3),
-                                    "avg_runtime_minutes": round(sum(values) / len(values), 3),
-                                    "total_runtime_minutes": round(sum(values), 3),
-                                    "drag_type": "高频拖慢项" if len(values) >= 3 and sum(values) / len(values) >= 30 else ("偶发长尾" if len(values) <= 2 and max(values) >= 60 else "需要观察")}
-            for key, values in grouped.items()
-        ]
+            if row.get("关联状态") == "unmatched_parent_only":
+                continue
+            grouped[tuple(row.get(key, "") for key in keys)].append(row.get(value_key))
+        result = []
+        for key, candidates in grouped.items():
+            values = [v for v in candidates if v is not None]
+            average = sum(values) / len(values) if values else None
+            maximum = max(values) if values else None
+            result.append(dict(zip(keys, key)) | {
+                "run_count": len(candidates), "timing_coverage": f"{len(values)}/{len(candidates)}",
+                "max_runtime_minutes": round(maximum, 3) if values else None,
+                "avg_runtime_minutes": round(average, 3) if values else None,
+                "total_runtime_minutes": round(sum(values), 3) if values else None,
+                "drag_type": "高频拖慢项" if len(values) >= 3 and average >= 30 else ("偶发长尾" if values and len(values) <= 2 and maximum >= 60 else "需要观察")})
+        return result
 
-    workflow_rank = rank(workflow_raw, ["repository", "workflow_name"], "run_e2e_minutes")
+    workflow_rank = rank(workflow_raw, ["repository", "workflow_name", "workflow_file", "scope"], "run_e2e_minutes")
     workflow_classification = {}
     for repo, data in repos_data.items():
-        for row in analyze_workflow_stats(data.get("runs", []), data.get("jobs", [])):
-            workflow_classification[(repo, row["工作流"])] = row
+        for row in analyze_workflow_stats(data.get("runs", []), data.get("jobs", []), repo=repo, workflows=configured_entries.get(repo, [])):
+            workflow_classification[(repo, row["工作流"], row["工作流文件"], row["统计范围"])] = row
     for row in workflow_rank:
-        classification = workflow_classification[(row["repository"], row["workflow_name"])]
+        classification = workflow_classification[(row["repository"], row["workflow_name"], row["workflow_file"], row["scope"])]
         row["编排型Workflow(是/否)"] = classification["编排型Workflow(是/否)"]
         row["执行Attempt覆盖"] = classification["执行Attempt覆盖"]
-    job_rank = rank(job_raw, ["repository", "workflow_name", "job_name"], "execution_minutes")
-    step_rank = rank(step_raw, ["repository", "workflow_name", "job_name", "step_name"], "execution_minutes")
+    job_rank = rank([row for row in job_raw if row.get("关联状态") == "matched"], ["repository", "workflow_name", "workflow_file", "scope", "job_name"], "execution_minutes")
+    step_rank = rank([row for row in step_raw if row.get("关联状态") == "matched"], ["repository", "workflow_name", "workflow_file", "scope", "job_name", "step_name"], "execution_minutes")
     for rows in (workflow_rank, job_rank, step_rank):
-        rows.sort(key=lambda row: (row["total_runtime_minutes"], row["max_runtime_minutes"]), reverse=True)
+        rows.sort(key=lambda row: (row["total_runtime_minutes"] if row["total_runtime_minutes"] is not None else -1, row["max_runtime_minutes"] if row["max_runtime_minutes"] is not None else -1), reverse=True)
 
     # Workflow E2E distribution: one counting unit per successful run (run-level,
     # attempt-aware, validity-thresholded); the PR-side CI E2E stays the
@@ -2225,6 +2305,11 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
         for value in [sec_to_min(run.get("duration_seconds"))]
         if run.get("conclusion") == "success" and value is not None and value >= min_duration
     ]
+    nightly_eligible = [run for repo, data in repos_data.items() for run in data.get("runs", [])
+                        if workflow_group_key(run, repo, configured_entries.get(repo, []))[3] == "schedule"
+                        and run.get("conclusion") == "success"]
+    nightly_samples = [d for run in nightly_eligible for d in [sec_to_min(run.get("duration_seconds"))]
+                       if d is not None and d >= min_duration]
     pr_count = sum(len(data.get("pr_metrics", [])) for data in repos_data.values())
 
     buckets = [("<60m", lambda value: value < 60), ("60-120m", lambda value: 60 <= value < 120),
@@ -2232,7 +2317,8 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
     distribution = []
     for label, predicate in buckets:
         matched = [value for value in e2e_samples if predicate(value)]
-        distribution.append({"bucket": label, "run_count": len(matched), "percentage": round(safe_div(len(matched) * 100, len(e2e_samples)), 1)})
+        distribution.append({"bucket": label, "run_count": len(matched),
+                             "percentage": round(safe_div(len(matched) * 100, len(e2e_samples)), 1) if e2e_samples else None})
     eligible = [run for data in repos_data.values() for run in data.get("runs", [])
                 if run.get("conclusion") == "success"]
     known = [sec_to_min(run.get("duration_seconds")) for run in eligible
@@ -2243,10 +2329,16 @@ def build_report_mode_data(repos_data: dict[str, dict], configured_entries: dict
          "说明": f"成功 attempt；门槛≥{min_duration:g}分钟；未达门槛 {len(known) - len(e2e_samples)}，未知 {len(eligible) - len(known)}；按父 run 日期选窗"},
         {"指标": "Workflow Runtime覆盖", "数值": f"{runtime_count}/{len(eligible)}", "说明": "成功 attempt；不应用 E2E 门槛"},
     ]
+    nightly_known = [sec_to_min(run.get("duration_seconds")) for run in nightly_eligible if sec_to_min(run.get("duration_seconds")) is not None]
+    coverage_rows.append({"指标": "定时 Nightly E2E覆盖", "数值": f"{len(nightly_samples)}/{len(nightly_eligible)}", "说明": f"成功 attempt；门槛≥{min_duration:g}分钟；未达门槛 {len(nightly_known) - len(nightly_samples)}，未知 {len(nightly_eligible) - len(nightly_known)}"})
+    for label, predicate in buckets:
+        count = sum(predicate(value) for value in nightly_samples)
+        coverage_rows.append({"指标": f"定时 Nightly E2E分布 {label}", "数值": count,
+                              "说明": f"{round(count * 100 / len(nightly_samples), 1)}%" if nightly_samples else "无达标样本，不计算占比"})
     coverage_rows.append({"指标": "执行分类口径", "数值": f"Job Runtime ≥{EXECUTION_JOB_MIN_SECONDS}秒",
                           "说明": "执行Attempt至少含一个执行Job；有Job执行及有效执行Runtime包含任意Job，与执行Attempt口径不同；仓库标记按所有Workflow的attempt合并计算。"})
-    for (repo, workflow), row in workflow_classification.items():
-        coverage_rows.append({"指标": f"{repo} / {workflow} 执行Attempt覆盖",
+    for (repo, workflow, filename, scope), row in workflow_classification.items():
+        coverage_rows.append({"指标": f"{repo} / {workflow} / {filename} / {scope} 执行Attempt覆盖",
                               "数值": row["执行Attempt覆盖"],
                               "说明": f"编排型Workflow：{row['编排型Workflow(是/否)']}；分母包含未知和编排attempt"})
     return {"Workflow Raw": workflow_raw, "Job Raw": job_raw, "Step Raw": step_raw,
@@ -2266,7 +2358,10 @@ def build_report_mode_sheets(repos_data: dict[str, dict], report_mode: str, conf
         return {"Management Summary": data["Management Metrics"], "Diagnostic Appendix": common["Workflow Drag Ranking"],
                 "Longest Job Summary": common["Longest Job Summary"], "Step Hotspots": common["Step Hotspots"]} | raw
     # Daily mode begins with actionable, run-count-aware hotspots.
-    current = (common["Workflow Drag Ranking"] + common["Longest Job Summary"] + common["Step Hotspots"])
+    current = data["Workflow Drag Ranking"] + data["Longest Job Summary"] + data["Step Hotspots"]
+    if current:
+        keys = list(dict.fromkeys(key for row in current for key in row))
+        current = [{key: row.get(key) for key in keys} for row in current]
     return {"Current Problems": current or [{"说明": "窗口内无当前问题。"}], "Daily Drill-down": common["Workflow Drag Ranking"],
             "Longest Job Summary": common["Longest Job Summary"], "Step Hotspots": common["Step Hotspots"]} | raw
 
@@ -2362,7 +2457,7 @@ def write_excel(filepath: str, sheets: dict[str, list[dict]]):
 
 # ─── 终端输出 ──────────────────────────────────────────────────────────
 
-def print_summary(repos_data: dict[str, dict]):
+def print_summary(repos_data: dict[str, dict], configured_entries=None):
     for repo_name, data in repos_data.items():
         runs = data.get("runs", [])
         jobs = data.get("jobs", [])
@@ -2380,7 +2475,7 @@ def print_summary(repos_data: dict[str, dict]):
         job_queues = [v * 60 for v in job_queues]
 
         print(f"\n{'='*60}")
-        print(f"📊 {repo_name}")
+        print(f"📊 {repo_name}（全部触发）")
         print(f"{'='*60}")
         print(f"  Runs:          {len(runs)}")
         print(f"  Jobs:          {total}")
@@ -2409,10 +2504,10 @@ def print_summary(repos_data: dict[str, dict]):
         # Top 5 workflows by run count
         wf_counts = defaultdict(int)
         for r in runs:
-            wf_counts[r["name"]] += 1
+            wf_counts[workflow_group_key(r, repo_name, (configured_entries or {}).get(repo_name, []))] += 1
         print(f"\n  最频繁的 5 个 Workflow:")
-        for wf, cnt in sorted(wf_counts.items(), key=lambda x: -x[1])[:5]:
-            print(f"    {wf}: {cnt} 次")
+        for (_, file, name, scope), cnt in sorted(wf_counts.items(), key=lambda x: -x[1])[:5]:
+            print(f"    {name} / {file} / {cohort_label(scope)}: {cnt} 次")
 
 
 # ─── 主流程 ─────────────────────────────────────────────────────────────
@@ -2429,13 +2524,14 @@ def fetch_all_for_repo(client: PostgresClient, repo_id: int, date_from: str, dat
         return {"runs": [], "jobs": [], "steps": [], "pr_metrics": [], "pr_workflows": []}
 
     run_ids = [r["id"] for r in runs]
-    jobs = fetch_jobs(client, run_ids)
+    raw_jobs = fetch_jobs(client, run_ids)
     run_keys = {(r["id"], r.get("run_attempt")) for r in runs}
-    jobs = [j for j in jobs if (j["run_id"], j.get("run_attempt")) in run_keys]
-    selected_jobs = [j for j in jobs if step_run_ids is None or j["run_id"] in step_run_ids]
-    job_keys = {(j["run_id"], j.get("run_attempt"), j["id"]) for j in selected_jobs}
-    steps = [] if skip_steps else [s for s in fetch_steps(client, [j["id"] for j in selected_jobs])
-                                    if (s.get("run_id"), s.get("run_attempt"), s["job_id"]) in job_keys]
+    jobs = [j for j in raw_jobs if (j["run_id"], j.get("run_attempt")) in run_keys]
+    selected_raw_jobs = [j for j in raw_jobs if step_run_ids is None or j["run_id"] in step_run_ids]
+    raw_steps = [] if skip_steps else fetch_steps(client, [j["id"] for j in selected_raw_jobs])
+    job_keys = {(j["run_id"], j.get("run_attempt"), j["id"]) for j in jobs
+                if step_run_ids is None or j["run_id"] in step_run_ids}
+    steps = [s for s in raw_steps if (s.get("run_id"), s.get("run_attempt"), s["job_id"]) in job_keys]
 
     pr_metrics = fetch_pr_metrics(client, [repo_id], date_from, date_to)
     pr_ids = [pm["id"] for pm in pr_metrics]
@@ -2451,6 +2547,8 @@ def fetch_all_for_repo(client: PostgresClient, repo_id: int, date_from: str, dat
         "runs": runs,
         "jobs": jobs,
         "steps": steps,
+        "raw_jobs": raw_jobs,
+        "raw_steps": raw_steps,
         "pr_metrics": pr_metrics,
         "pr_workflows": pr_workflows,
     }
@@ -2544,11 +2642,13 @@ def main():
     # Fetch data：一个只读 PostgreSQL 连接配置服务所有仓库。
     repos_data = {}
     overview_data = []
+    active_entries_by_repo = {}
+    wanted_workflows = {name.lower() for name in args.workflow} if args.workflow else None
     for repo_name in repo_names:
         client, repo_id = _resolve(repo_name)
-        entries = configured_entries.get(repo_name, []) if not args.workflow else []
+        entries = configured_entries.get(repo_name, [])
         wf_patterns = args.workflow or [w["name"] for w in entries if not w.get("file")] or None
-        wf_files = [w["file"] for w in entries if w.get("file")] or None
+        wf_files = None if args.workflow else ([w["file"] for w in entries if w.get("file")] or None)
         selected = args.workflow or [w["name"] for w in entries]
         print(f"\n⏳ 获取 {repo_name} (id={repo_id}) 数据..." + (f" workflow={selected}" if selected else ""))
         # Terminal-only output has no consumer for step rows. Drill-down only
@@ -2570,47 +2670,50 @@ def main():
         repos_data[repo_name] = data
         print(f"  ✅ Runs: {len(data['runs'])}, Jobs: {len(data['jobs'])}, "
               f"Steps: {len(data['steps'])}, PRs: {len(data['pr_metrics'])}")
-        # 总览每个 workflow 一行，避免把 NPU/GPU 聚合成一个任意命名的仓库行。
-        rm = {r["id"]: r for r in data["runs"]}
-        workflow_names = selected or sorted({r["name"] for r in data["runs"]})
-        for workflow_name in workflow_names:
-            workflow_runs = [
-                r for r in data["runs"]
-                if r.get("name", "").lower() == workflow_name.lower()
-            ]
-            workflow_run_ids = {r["id"] for r in workflow_runs}
-            successful_run_ids = {
-                r["id"] for r in workflow_runs if r.get("conclusion") == "success"
-            }
-            run_durs = [
-                duration for duration in (
-                    sec_to_min(r.get("duration_seconds")) for r in workflow_runs
-                    if r.get("conclusion") == "success"
-                ) if duration is not None and duration >= args.min_duration
-            ]
-            workflow_jobs = [job for job in data["jobs"] if job["run_id"] in workflow_run_ids]
-            successful_jobs = [job for job in workflow_jobs if job.get("conclusion") == "success"]
-            resource_jobs = workflow_jobs or data.get("resource_hints", {}).get(workflow_name, [])
-            job_queues = collect_workflow_job_queues(data["jobs"], rm, workflow_run_ids)
-            workflow_file = resolve_workflow_file(workflow_name, workflow_runs, entries)
-            static_resources = next(
-                (item.get("static_resources") for item in entries if item["name"].lower() == workflow_name.lower()),
-                None,
-            )
+        if wanted_workflows:
+            fetched_files = {r.get("workflow_file") for r in data["runs"] if r.get("workflow_file")}
+            active_entries = [w for w in entries
+                              if w.get("name", "").lower() in wanted_workflows
+                              or (w.get("file") and w["file"] in fetched_files)]
+        else:
+            active_entries = entries
+        active_entries_by_repo[repo_name] = active_entries
+        # Preserve file and attempt identities when computing each cohort.
+        groups = defaultdict(list)
+        for run in data["runs"]:
+            groups[workflow_group_key(run, repo_name, active_entries)].append(run)
+        for entry in active_entries:
+            if entry.get("comparison_name") == "Nightly" and entry.get("file"):
+                groups[workflow_group_key({"workflow_file": entry["file"], "event": "schedule"}, repo_name, active_entries)]
+            elif entry.get("comparison_name") != "Nightly" and entry.get("name"):
+                entry_file = entry.get("file") or ""
+                exists = any(key[2] == entry["name"] and (not entry_file or key[1] == entry_file) for key in groups)
+                if not exists:
+                    groups[workflow_group_key({"workflow_file": entry_file, "name": entry["name"]}, repo_name, active_entries)]
+        if wanted_workflows:
+            existing_names = {key[2].lower() for key in groups}
+            configured_selected = {w.get("name", "").lower() for w in active_entries}
+            for workflow_name in args.workflow:
+                if workflow_name.lower() not in existing_names and workflow_name.lower() not in configured_selected:
+                    groups[workflow_group_key({"name": workflow_name}, repo_name, active_entries)]
+        for (_, workflow_file, workflow_name, scope), workflow_runs in groups.items():
+            keys = {(r["id"], r.get("run_attempt")) for r in workflow_runs}
+            workflow_jobs = [j for j in data["jobs"] if (j["run_id"], j.get("run_attempt")) in keys]
+            successful_jobs = [j for j in workflow_jobs if j.get("conclusion") == "success"]
+            run_durs = [d for r in workflow_runs if r.get("conclusion") == "success"
+                        for d in [sec_to_min(r.get("duration_seconds"))] if d is not None and d >= args.min_duration]
+            job_queues = [q for j in successful_jobs for q in [_calc_queue_min(j)] if q is not None]
+            static_resources = next((e.get("static_resources") for e in active_entries if e.get("file") == workflow_file), None)
             overview_data.append({
-                "repo": repo_name,
-                "workflow_file": workflow_file,
-                "workflow_name": workflow_name,
-                "resource_requirement": workflow_resource_summary(resource_jobs, static_resources),
+                "repo": repo_name, "workflow_file": workflow_file, "workflow_name": workflow_name,
+                "scope": cohort_label(scope), "event": scope,
+                "resource_requirement": workflow_resource_summary(workflow_jobs or data.get("resource_hints", {}).get(workflow_name, []), static_resources),
                 "total_run_count": len(workflow_runs),
                 "success_run_count": sum(r.get("conclusion") == "success" for r in workflow_runs),
                 "unknown_success_count": sum(r.get("conclusion") == "success" and sec_to_min(r.get("duration_seconds")) is None for r in workflow_runs),
                 "below_threshold_success_count": sum(r.get("conclusion") == "success" and sec_to_min(r.get("duration_seconds")) is not None and sec_to_min(r.get("duration_seconds")) < args.min_duration for r in workflow_runs),
-                "total_job_count": len(workflow_jobs),
-                "success_job_count": len(successful_jobs),
-                "min_duration": args.min_duration,
-                "durations": run_durs,
-                "queues": job_queues,
+                "total_job_count": len(workflow_jobs), "success_job_count": len(successful_jobs),
+                "min_duration": args.min_duration, "durations": run_durs, "queues": job_queues,
             })
 
     if not any(d["runs"] for d in repos_data.values()):
@@ -2618,7 +2721,7 @@ def main():
         return
 
     # Terminal summary
-    print_summary(repos_data)
+    print_summary(repos_data, active_entries_by_repo)
 
     # Build analysis sheets
     sheets = {}
@@ -2632,7 +2735,7 @@ def main():
 
     # Multi-repo comparison
     if len(repo_names) > 1:
-        sheets["仓库对比"] = analyze_comparison(repos_data)
+        sheets["仓库对比"] = analyze_comparison(repos_data, active_entries_by_repo)
 
     # Per-repo analysis
     for repo_name, data in repos_data.items():
@@ -2644,10 +2747,10 @@ def main():
         if len(runs) == 0:
             continue
 
-        wf = analyze_workflow_stats(runs, jobs, success_only=args.success_only, min_duration=args.min_duration)
+        wf = analyze_workflow_stats(runs, jobs, success_only=args.success_only, min_duration=args.min_duration, repo=repo_name, workflows=active_entries_by_repo.get(repo_name, []))
         sheets[_sp(sheet_prefix, "工作流统计")] = wf
 
-        js = analyze_job_stats(runs, jobs, success_only=args.success_only, min_duration=args.min_duration)
+        js = analyze_job_stats(runs, jobs, success_only=args.success_only, min_duration=args.min_duration, repo=repo_name, workflows=active_entries_by_repo.get(repo_name, []))
         sheets[_sp(sheet_prefix, "任务统计")] = js
 
         if steps:
@@ -2669,7 +2772,7 @@ def main():
     # Report-mode sheets lead the workbook (monthly starts with Management Summary,
     # daily starts with Current Problems, per ADR-013).
     if args.report_mode:
-        report_sheets = build_report_mode_sheets(repos_data, args.report_mode, configured_entries, args.min_duration)
+        report_sheets = build_report_mode_sheets(repos_data, args.report_mode, active_entries_by_repo, args.min_duration)
         sheets = {**report_sheets, **sheets}
 
     # Write Excel
@@ -2690,7 +2793,7 @@ def main():
             html_out = outfile.replace(".xlsx", "-insights.html") if len(repo_names) == 1 else f"{repo_name.replace('/', '_')}-insights-{date_from}_to_{date_to}.html"
             api_info = "数据源：Action Insight 本地 PostgreSQL"
             write_html_report(html_out, repo_name, date_from, date_to, runs, jobs, steps,
-                              step_names_map, args.success_only, args.min_duration, api_info)
+                              step_names_map, args.success_only, args.min_duration, api_info, active_entries_by_repo.get(repo_name, []))
 
     # 下钻 HTML uses a separate, explicit workflow allowlist. This prevents
     # scheduled and GPU workflows from entering a PR/NPU diagnostic by name.
@@ -2721,7 +2824,7 @@ def main():
         repo_tag = "_vs_".join(r.replace("/", "_") for r in repo_names)
         drill_out = (args.output.replace(".xlsx", "-drilldown.html") if args.output
                      else f"{repo_tag}-drilldown-{date_tag}.html")
-        api_info = "数据源：Action Insight 本地 PostgreSQL；workflow 白名单已排除定时与 GPU 任务"
+        api_info = "数据源：Action Insight 本地 PostgreSQL；按 npu_drilldown 配置白名单选取 workflow，不按事件过滤"
         write_drilldown_html(drill_out, drilldown_repos_data, date_from, date_to, step_names_map, api_info, min_minutes=args.drilldown_min, resource_pools=resource_pools)
 
 

@@ -47,8 +47,10 @@ uv run scripts/ci_analyze.py \
 
 ## 报告契约
 
+- `comparison_name: Nightly` 按文件配置识别；定时与其他事件分组及覆盖遵循 [ADR-043 覆盖与比较](../../../docs/adr/043-workflow-attempt-trigger-evidence.md#覆盖与比较)，不得从名称推断。
+
 - 报告模式的 Workflow E2E 分布、时长门槛及覆盖遵循 ADR-043；当前实现尚未完成 attempt 级选样及出处验证，不能用于可信计时比较。PR 侧 CI E2E 使用 `pr_metrics.ci_duration_seconds` 包络口径（最早 run 创建 → 最晚 run 结束），仅用于 PR 统计，不与 run 级分布混用。
-- Excel 必含 `Workflow Raw`、`Job Raw`、`Step Raw`，保存窗口内所有可用 run/job/step 行及可追溯标识；非 PR workflow 也不得遗漏。
+- 报告模式（`--report-mode`）Excel 必含 `Workflow Raw`、`Job Raw`、`Step Raw`，保存窗口内所有可用 run/job/step 行及可追溯标识；非 PR workflow 也不得遗漏。默认 Excel 不含这三个原始数据表。
 - 月报包含 `Management Summary`（核心指标、E2E 四档分布、月度判定与异常清单，空指标带可核验原因）和 `Diagnostic Appendix`；日诊断以 `Current Problems` 开始，并区分高频拖慢项、偶发长尾与待观察项。
 - 默认总览中任一 E2E/排队空值必须带同一行的 `空值判断依据`，包含可核验计数；不得只写“无数据”。
 - `workflow.file` 优先于显示名，动态 `run-name` 必须归一为配置显示名；`static_resources` 优先于 runner label 推断。
