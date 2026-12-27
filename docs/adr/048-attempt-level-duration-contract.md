@@ -109,15 +109,18 @@ already migrated.
 - **Deprecated ADR**: ADR-043 is marked superseded and kept as a historical snapshot. ADR-023's
   idle-gap exclusion remains valid and is generalized here to every attempt; ADR-015's Job Queue
   definition remains as the auxiliary Job startup wait.
-- **Still legacy until migrated**: `.agents/skills/ci-effective-report/scripts/ci_analyze.py`
-  still exposes trigger-based `E2E`/`total_duration_seconds` fields in workflow stats, overview,
-  management summary, Workflow Raw, and drilldown HTML; dashboard/PR read-model paths may likewise
-  still consume legacy fields. These consume `duration_seconds`/legacy `total_duration_seconds` and
+- **Migrated (2026-12-27)**: `.agents/skills/ci-effective-report/scripts/ci_analyze.py` now uses
+  validated `timing_evidence.runtime_seconds` as the primary workflow/attempt duration in workflow
+  stats, overview, management summary, Workflow Raw, drag rankings, comparison, HTML report, and
+  drilldown selection/metrics. Trigger-based Workflow E2E labels/fields and the trigger-based
+  Workflow queue PR-detail column were removed; Job startup wait remains per-Job.
+- **Still legacy until migrated**: dashboard/PR read-model paths may still consume legacy
+  `total_duration_seconds`/`queue_duration_seconds` fields and display Workflow E2E labels; they
   must be switched to validated `runtime_seconds` before they implement this ADR.
-- **Migration target**: report/dashboard/API consumers read `timing_evidence.runtime_seconds`
-  (validated) for attempt duration and Job evidence for Job startup wait; output labels distinguish
-  attempt duration from legacy trigger E2E; tests cover rerun inclusion, unknown/zero separation,
-  threshold accounting, and coverage denominators.
+- **Migration target**: dashboard/API consumers read `timing_evidence.runtime_seconds` (validated)
+  for attempt duration and Job evidence for Job startup wait; output labels distinguish attempt
+  duration from legacy trigger E2E; tests cover rerun inclusion, unknown/zero separation, threshold
+  accounting, and coverage denominators.
 - **Backfill**: existing runtime evidence is reusable. Missing runtime evidence can be filled by
   the existing timing-evidence backfill tool using attempt-bound payloads; no trigger recovery is
   required or attempted.
