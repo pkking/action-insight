@@ -1,6 +1,6 @@
 # ADR-023: Attempt-scoped durations exclude the idle gap before reruns
 
-**Status**: Accepted
+**Status**: Accepted; superseded by [ADR-043](043-workflow-attempt-trigger-evidence.md), then [ADR-048](048-attempt-level-duration-contract.md) (idle-gap exclusion retained for every attempt)
 
 ## Context
 

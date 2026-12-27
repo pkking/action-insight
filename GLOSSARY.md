@@ -1,6 +1,6 @@
 # CI 报告领域术语
 
-用于区分 CI 报告中可观测的执行与编排活动；计时和覆盖契约见 [ADR-043](docs/adr/043-workflow-attempt-trigger-evidence.md)。
+用于区分 CI 报告中可观测的执行与编排活动；计时和覆盖契约见 [ADR-048](docs/adr/048-attempt-level-duration-contract.md)。
 
 ## 执行与编排
 

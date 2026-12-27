@@ -5,7 +5,7 @@ description: 使用 Action Insight 本地 PostgreSQL 数据生成 CI 对比、�
 
 # CI Effective Report
 
-生成或修改 Workflow attempt 计时、Job 启动等待或 CI 对比报告前，必须先读仓库的 `docs/adr/043-workflow-attempt-trigger-evidence.md`，按其证据和覆盖契约执行。当前实现尚未完成该契约，不得将报告计时视为已验证证据。
+生成或修改 Workflow attempt 计时、Job 启动等待或 CI 对比报告前，必须先读仓库的 `docs/adr/048-attempt-level-duration-contract.md`，按其证据和覆盖契约执行。当前实现尚未完成该契约，不得将报告计时视为已验证证据。
 
 唯一的报告出口。只读本地 PostgreSQL 的 `repos`、`runs`、`workflow_attempts`、`workflow_jobs`、`workflow_steps`、`pr_metrics` 与 `pr_workflow_attempts`（attempt 级 PR 链接，rerun 在 PR 计数中可见；run 级 `pr_workflows` 仅在无 attempt 链接时回退）；旧 `jobs`/`steps` 仅作历史回退。Job startup wait 指 job `created_at → started_at`，不以 run 创建时间代替，也不等同于纯调度队列等待。无可信 trigger 的 rerun 不计入 E2E；Workflow Raw 单独提供 attempt start → completion 的运行时长。
 
@@ -47,9 +47,9 @@ uv run scripts/ci_analyze.py \
 
 ## 报告契约
 
-- `comparison_name: Nightly` 按文件配置识别；定时与其他事件分组及覆盖遵循 [ADR-043 覆盖与比较](../../../docs/adr/043-workflow-attempt-trigger-evidence.md#覆盖与比较)，不得从名称推断。
+- `comparison_name: Nightly` 按文件配置识别；定时与其他事件分组及覆盖遵循 [ADR-048 覆盖与比较](../../../docs/adr/048-attempt-level-duration-contract.md#覆盖与比较)，不得从名称推断。
 
-- 报告模式的 Workflow E2E 分布、时长门槛及覆盖遵循 ADR-043；当前实现尚未完成 attempt 级选样及出处验证，不能用于可信计时比较。PR 侧 CI E2E 使用 `pr_metrics.ci_duration_seconds` 包络口径（最早 run 创建 → 最晚 run 结束），仅用于 PR 统计，不与 run 级分布混用。
+- 报告模式的 Attempt 耗时分布、时长门槛及覆盖遵循 ADR-048；当前实现尚未迁移到 attempt 级耗时，仍展示旧 ADR-043 的 Workflow E2E 字段，不能用于可信计时比较。PR 侧 CI E2E 使用 `pr_metrics.ci_duration_seconds` 包络口径（最早 run 创建 → 最晚 run 结束），仅用于 PR 统计，不与 run 级分布混用。
 - 报告模式（`--report-mode`）Excel 必含 `Workflow Raw`、`Job Raw`、`Step Raw`，保存窗口内所有可用 run/job/step 行及可追溯标识；非 PR workflow 也不得遗漏。默认 Excel 不含这三个原始数据表。
 - 月报包含 `Management Summary`（核心指标、E2E 四档分布、月度判定与异常清单，空指标带可核验原因）和 `Diagnostic Appendix`；日诊断以 `Current Problems` 开始，并区分高频拖慢项、偶发长尾与待观察项。
 - 默认总览中任一 E2E/排队空值必须带同一行的 `空值判断依据`，包含可核验计数；不得只写“无数据”。
