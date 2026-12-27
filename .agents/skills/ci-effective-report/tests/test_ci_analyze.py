@@ -20,7 +20,7 @@ def _run(rid, name, dur_sec, event="push", created="2026-07-15T10:00:00Z", concl
         "event": event, "status": "completed", "conclusion": conclusion,
         "created_at": created, "updated_at": "2026-07-15T11:30:00Z",
         "html_url": f"https://github.com/o/r/actions/runs/{rid}",
-        "duration_seconds": dur_sec, "date": "2026-07-15", "workflow_file": "e2e.yml",
+        "duration_seconds": dur_sec, "attempt_runtime_seconds": dur_sec, "date": "2026-07-15", "workflow_file": "e2e.yml",
     }
 
 
@@ -149,17 +149,18 @@ class FetchRunsTests(unittest.TestCase):
         self.assertIsNone(runs[1]["duration_seconds"])
         stats = MODULE.analyze_workflow_stats(runs, [])[0]
         self.assertEqual(stats["运行次数"], 2)
-        self.assertEqual(stats["E2E覆盖"], "1/2")
-        self.assertEqual(stats["Runtime覆盖"], "2/2")
-        self.assertEqual(stats["P90 E2E(分钟)"], 721)
+        self.assertEqual(stats["Attempt耗时覆盖"], "2/2")
+        self.assertEqual(stats["Attempt耗时未达门槛"], 0)
+        self.assertEqual(stats["Attempt耗时未知"], 0)
+        self.assertAlmostEqual(stats["P90 Attempt耗时(分钟)"], 656.93)
         jobs = [{"id": 101, "run_id": fixture["run_id"], "run_attempt": 1, "name": "first"},
                 {"id": 201, "run_id": fixture["run_id"], "run_attempt": 2, "name": "rerun"}]
         data = {"o/r": {"runs": runs, "jobs": jobs, "steps": [], "pr_metrics": [], "pr_workflows": []}}
         report = MODULE.build_report_mode_data(data)
         self.assertEqual([(j["run_attempt"], j["job_id"]) for j in report["Job Raw"]], [(1, 101), (2, 201)])
         coverage = {r["指标"]: r["数值"] for r in report["Management Metrics"]}
-        self.assertEqual(coverage["Workflow E2E覆盖"], "1/2")
-        self.assertEqual(coverage["Workflow Runtime覆盖"], "2/2")
+        self.assertEqual(coverage["Attempt耗时覆盖"], "2/2")
+        self.assertNotIn("Workflow Runtime覆盖", coverage)
 
         import tempfile
         from unittest.mock import patch
@@ -173,18 +174,18 @@ class FetchRunsTests(unittest.TestCase):
                 MODULE.main()
             workbook = load_workbook(output, data_only=True)
             metrics = {row[0]: row[1] for row in list(workbook["Management Summary"].values)[1:]}
-            self.assertEqual(metrics["Workflow E2E覆盖"], "1/2")
-            self.assertEqual(metrics["Workflow Runtime覆盖"], "2/2")
+            self.assertEqual(metrics["Attempt耗时覆盖"], "2/2")
+            self.assertNotIn("Workflow Runtime覆盖", metrics)
             rows = list(workbook["Workflow Raw"].values)
             raw = [dict(zip(rows[0], row)) for row in rows[1:]]
             rerun = next(row for row in raw if row["run_attempt"] == 2)
-            self.assertAlmostEqual(rerun["rerun_attempt_runtime_minutes"] * 60, 5358)
-            self.assertIsNone(rerun["run_e2e_minutes"])
+            self.assertAlmostEqual(rerun["attempt_runtime_minutes"] * 60, 5358)
+            self.assertNotIn("run_e2e_minutes", rerun)
             self.assertFalse(any("speedup" in str(cell).lower() or "delta" in str(cell).lower() for sheet in workbook for row in sheet.values for cell in row if cell is not None))
             workbook.close()
 
             # Exercise the actual embedded JavaScript against the generated artifact.
-            # A rerun-only slice has no valid E2E samples, but retains Runtime.
+            # A rerun-only slice still has a valid Attempt耗时 sample (ADR-048).
             import subprocess
             html_path = Path(directory) / "drilldown.html"
             MODULE.write_drilldown_html(html_path, {"o/r": {"runs": [runs[1]], "jobs": jobs}},
@@ -192,9 +193,8 @@ class FetchRunsTests(unittest.TestCase):
             script = html_path.read_text().split('<script>', 1)[1].split('</script>', 1)[0]
             harness = """\nconst elements = {};\nglobalThis.document = {getElementById: id => elements[id] ||= {innerHTML:''}};\n""" + script + "\nconsole.log(JSON.stringify({stats: renderStats('o/r'), rows: elements.rows0.innerHTML}));"
             rendered = json.loads(subprocess.run(["node", "-e", harness], check=True, capture_output=True, text=True).stdout)
-            self.assertIn('- (0/1)', rendered['stats'])
-            self.assertNotIn('0% (0/1)', rendered['stats'])
-            self.assertIn('<td class="num">-</td><td class="num">89.3</td>', rendered['rows'])
+            self.assertIn('0% (1/1)', rendered['stats'])
+            self.assertIn('<td class="num">89.3</td>', rendered['rows'])
 
     def test_untrusted_evidence_and_parent_fallback_are_unknown(self):
         rows = []
@@ -315,10 +315,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(row["总Run数"], 54)
         self.assertEqual(row["成功Run数"], 0)
         self.assertEqual(row["有效成功Run数"], 0)
-        self.assertIsNone(row["E2E 平均(分钟)"])
+        self.assertIsNone(row["Attempt耗时 平均(分钟)"])
         self.assertEqual(
             row["空值判断依据"],
-            "总 Run=54，成功 Run=0，E2E 不计算；Jobs=16，成功 Jobs=0，排队不计算",
+            "总 Run=54，成功 Run=0，Attempt耗时不计算；Jobs=16，成功 Jobs=0，排队不计算",
         )
 
     def test_resource_pool_usage_is_clipped_to_window_and_hour(self):
@@ -333,7 +333,7 @@ class ConfigTests(unittest.TestCase):
         reason = MODULE.overview_missing_reason(
             {"total_run_count": 0}, [], [],
         )
-        self.assertEqual(reason, "窗口内无 Run，E2E 与排队均无法计算")
+        self.assertEqual(reason, "窗口内无 Run，Attempt耗时与排队均无法计算")
 
     def test_workflow_filter_is_exact_and_case_insensitive(self):
         clause = MODULE._workflow_match_clause(["E2E"])
@@ -436,7 +436,7 @@ class ConfigTests(unittest.TestCase):
     def test_overview_headers_have_metric_comments(self):
         from openpyxl import load_workbook
         output = "/tmp/ci-effective-overview.xlsx"
-        MODULE.write_excel(output, {"总览": [{"仓库": "o/r", "E2E P90(分钟)": 10}]})
+        MODULE.write_excel(output, {"总览": [{"仓库": "o/r", "Attempt耗时 P90(分钟)": 10}]})
         ws = load_workbook(output)["总览"]
         self.assertIn("P90", ws["B1"].comment.text)
 
@@ -899,11 +899,11 @@ class RerunTimingTests(unittest.TestCase):
         data = {"known": {"runs": runs, "jobs": []}, "unknown": {"runs": [_run(4, "CI", None)], "jobs": []}}
         report = MODULE.build_report_mode_data(data, min_duration=5)
         metrics = {row["指标"]: row for row in report["Management Metrics"]}
-        self.assertEqual(metrics["Workflow E2E覆盖"]["数值"], "1/4")
-        self.assertIn("未达门槛 1，未知 2", metrics["Workflow E2E覆盖"]["说明"])
+        self.assertEqual(metrics["Attempt耗时覆盖"]["数值"], "1/4")
+        self.assertIn("未达门槛 1，未知 2", metrics["Attempt耗时覆盖"]["说明"])
         comparison = {row["仓库"]: row for row in MODULE.analyze_comparison(data)}
-        self.assertEqual(comparison["unknown"]["Run 耗时覆盖"], "0/1")
-        self.assertIsNone(comparison["unknown"]["平均 Run 耗时(分钟)"])
+        self.assertEqual(comparison["unknown"]["Attempt耗时覆盖"], "0/1")
+        self.assertIsNone(comparison["unknown"]["平均 Attempt耗时(分钟)"])
 
     def test_comparison_reports_first_and_rerun_composition(self):
         first = _run(1, "CI", 600)
@@ -919,7 +919,7 @@ class RerunTimingTests(unittest.TestCase):
     def test_comparison_emits_no_speedup_claim_when_coverage_or_composition_differs(self):
         covered = _run(1, "CI", 600)
         rerun = _run(1, "CI", 600)
-        rerun.update(run_attempt=2, duration_seconds=None)
+        rerun.update(run_attempt=2, duration_seconds=None, attempt_runtime_seconds=None)
         data = {
             "a/full": {"runs": [covered, covered], "jobs": []},
             "b/partial": {"runs": [covered, rerun], "jobs": []},
@@ -931,11 +931,11 @@ class RerunTimingTests(unittest.TestCase):
                 self.assertNotRegex(key, r"提速|提升|变化率|Δ|快|慢")
         by_repo = {row["仓库"]: row for row in rows}
         # 部分覆盖与全未知两侧都不派生可比均值，只保留各自覆盖与构成。
-        self.assertEqual(by_repo["b/partial"]["Run 耗时覆盖"], "1/2")
-        self.assertEqual(by_repo["c/unknown"]["Run 耗时覆盖"], "0/1")
-        self.assertIsNone(by_repo["c/unknown"]["平均 Run 耗时(分钟)"])
-        self.assertIsNone(by_repo["c/unknown"]["P50 Run 耗时(分钟)"])
-        self.assertIsNone(by_repo["c/unknown"]["P90 Run 耗时(分钟)"])
+        self.assertEqual(by_repo["b/partial"]["Attempt耗时覆盖"], "1/2")
+        self.assertEqual(by_repo["c/unknown"]["Attempt耗时覆盖"], "0/1")
+        self.assertIsNone(by_repo["c/unknown"]["平均 Attempt耗时(分钟)"])
+        self.assertIsNone(by_repo["c/unknown"]["P50 Attempt耗时(分钟)"])
+        self.assertIsNone(by_repo["c/unknown"]["P90 Attempt耗时(分钟)"])
 
     def test_rerun_runtime_is_separate_from_e2e_without_database(self):
         rows = []
@@ -956,8 +956,8 @@ class RerunTimingTests(unittest.TestCase):
         self.assertTrue(all(r['duration_seconds'] is None for r in runs))
         data = {'o/r': {'runs': runs, 'jobs': [], 'steps': [], 'pr_metrics': [], 'pr_workflows': []}}
         report = MODULE.build_report_mode_data(data)
-        self.assertEqual([r['rerun_attempt_runtime_minutes'] for r in report['Workflow Raw']], [5358 / 60, None, None])
-        self.assertTrue(all(r['run_e2e_minutes'] is None for r in report['Workflow Raw']))
+        self.assertEqual([r['attempt_runtime_minutes'] for r in report['Workflow Raw']], [5358 / 60, None, None])
+        self.assertTrue(all('run_e2e_minutes' not in r for r in report['Workflow Raw']))
 
 
 class ReportModeTests(unittest.TestCase):
@@ -979,7 +979,7 @@ class ReportModeTests(unittest.TestCase):
         self.assertEqual(monthly["Workflow Raw"][0]["workflow_run_id"], 1)
         self.assertEqual(monthly["Job Raw"][0]["job_id"], 10)
         self.assertEqual(monthly["Step Raw"][0]["step_name"], "Run tests")
-        self.assertEqual([row["数值"] for row in monthly["Management Summary"] if str(row["指标"]).startswith("全部触发 Workflow E2E分布")], [1, 1, 0, 0])
+        self.assertEqual([row["数值"] for row in monthly["Management Summary"] if str(row["指标"]).startswith("全部触发 Attempt耗时分布")], [1, 1, 0, 0])
         judgment = next(row for row in monthly["Management Summary"] if row["指标"] == "月度判定")
         self.assertEqual(judgment["数值"], "不达标")  # run 级达标率 50%（90min + 30min 成功 run）
         self.assertEqual(judgment["说明"], "主要矛盾在执行阶段")
@@ -997,8 +997,8 @@ class ReportModeTests(unittest.TestCase):
         repos_data["o/r"]["runs"].append(_run(4, "E2E", 2 * 60))                           # below validity threshold
         monthly = MODULE.build_report_mode_sheets(repos_data, "monthly_summary")
         summary = {row["指标"]: row for row in monthly["Management Summary"]}
-        self.assertEqual([summary[f"全部触发 Workflow E2E分布 {b}"]["数值"] for b in ("<60m", "60-120m", "120-240m", ">240m")], [1, 1, 0, 0])
-        self.assertEqual(summary["Workflow E2E 达标率(%)"].get("数值"), 50.0)
+        self.assertEqual([summary[f"全部触发 Attempt耗时分布 {b}"]["数值"] for b in ("<60m", "60-120m", "120-240m", ">240m")], [1, 1, 0, 0])
+        self.assertEqual(summary["Attempt耗时 达标率(%)"].get("数值"), 50.0)
 
     def test_pr_stats_uses_envelope_ci_e2e_from_pr_metrics(self):
         pr = {"id": 5, "pr_number": 1, "title": "t", "author": "a", "created_at": "2026-07-15T09:00:00Z",
@@ -1185,17 +1185,17 @@ class ReviewRegressionTests(unittest.TestCase):
         metrics = {row["指标"]: row for row in report["Management Metrics"]}
         self.assertEqual(metrics[">240m 长尾占比(%)"]["数值"], "")
         for bucket in ("<60m", "60-120m", "120-240m", ">240m"):
-            self.assertEqual(metrics[f"全部触发 Workflow E2E分布 {bucket}"]["说明"], "")
+            self.assertEqual(metrics[f"全部触发 Attempt耗时分布 {bucket}"]["说明"], "")
 
     def test_exact_threshold_is_eligible_everywhere(self):
         run = _run(1, "CI", 300, event="schedule")
         run["run_attempt"] = 1
         entries = {"o/r": [{"name": "CI", "file": "e2e.yml", "comparison_name": "Nightly"}]}
         stats = MODULE.analyze_workflow_stats([run], [], min_duration=5, repo="o/r", workflows=entries["o/r"])[0]
-        self.assertEqual((stats["E2E覆盖"], stats["E2E未达门槛"]), ("1/1", 0))
+        self.assertEqual((stats["Attempt耗时覆盖"], stats["Attempt耗时未达门槛"]), ("1/1", 0))
         metrics = {row["指标"]: row for row in MODULE.build_report_mode_data(
             {"o/r": {"runs": [run], "jobs": []}}, entries, 5)["Management Metrics"]}
-        self.assertEqual(metrics["定时 Nightly E2E覆盖"]["数值"], "1/1")
+        self.assertEqual(metrics["定时 Nightly Attempt耗时覆盖"]["数值"], "1/1")
 
     def test_overview_reports_queue_coverage(self):
         row = MODULE.build_overview([{
@@ -1208,7 +1208,51 @@ class ReviewRegressionTests(unittest.TestCase):
     def test_default_workflow_stats_do_not_add_runtime_average(self):
         stats = MODULE.analyze_workflow_stats([_run(1, "CI", 600)], [], repo="o/r",
                                               workflows=[{"name": "CI", "file": "e2e.yml"}])[0]
-        self.assertNotIn("平均Runtime(分钟)", stats)
+        self.assertIn("平均Attempt耗时(分钟)", stats)
+        self.assertNotIn("E2E覆盖", stats)
+
+
+class AttemptDurationContractTests(unittest.TestCase):
+    def test_attempt_duration_uses_own_runtime_and_excludes_idle_gap(self):
+        first = {**_run(1, "CI", 600, created="2026-12-01T10:00:00Z"),
+                 "run_attempt": 1, "attempt_runtime_seconds": 600,
+                 "duration_seconds": 86400, "queue_duration_seconds": 7200}
+        rerun = {**_run(1, "CI", 300, created="2026-12-01T10:00:00Z"),
+                 "run_attempt": 2, "attempt_runtime_seconds": 300,
+                 "duration_seconds": 86400, "queue_duration_seconds": 7200,
+                 "attempt_started_at": "2026-12-03T10:00:00Z"}
+        stats = MODULE.analyze_workflow_stats([first, rerun], [], min_duration=0, repo="o/r",
+                                              workflows=[{"name": "CI", "file": "e2e.yml"}])[0]
+        self.assertEqual(stats["运行次数"], 2)
+        self.assertEqual(stats["Attempt耗时覆盖"], "2/2")
+        self.assertEqual(stats["Attempt耗时未知"], 0)
+        self.assertAlmostEqual(stats["平均Attempt耗时(分钟)"], 7.5)
+        self.assertAlmostEqual(stats["P50 Attempt耗时(分钟)"], 7.5)
+
+        thresholded = MODULE.analyze_workflow_stats([first, rerun], [], min_duration=6, repo="o/r",
+                                                   workflows=[{"name": "CI", "file": "e2e.yml"}])[0]
+        self.assertEqual(thresholded["Attempt耗时覆盖"], "1/2")
+        self.assertEqual(thresholded["Attempt耗时未达门槛"], 1)
+        self.assertEqual(thresholded["Attempt耗时未知"], 0)
+        report = MODULE.build_report_mode_data(
+            {"o/r": {"runs": [first, rerun], "jobs": []}},
+            {"o/r": [{"name": "CI", "file": "e2e.yml"}]}, min_duration=0)
+        self.assertEqual([row["attempt_runtime_minutes"] for row in report["Workflow Raw"]], [10.0, 5.0])
+        self.assertTrue(all("run_e2e_minutes" not in row for row in report["Workflow Raw"]))
+
+    def test_missing_and_zero_attempt_runtime_are_separate(self):
+        missing = {**_run(1, "CI", None), "run_attempt": 1, "attempt_runtime_seconds": None}
+        zero = {**_run(2, "CI", 0), "run_attempt": 1, "attempt_runtime_seconds": 0}
+        stats = MODULE.analyze_workflow_stats([missing, zero], [], min_duration=5, repo="o/r",
+                                              workflows=[{"name": "CI", "file": "e2e.yml"}])[0]
+        self.assertEqual(stats["Attempt耗时覆盖"], "0/2")
+        self.assertEqual(stats["Attempt耗时未达门槛"], 1)
+        self.assertEqual(stats["Attempt耗时未知"], 1)
+        self.assertIsNone(stats["平均Attempt耗时(分钟)"])
+        zero_ok = MODULE.analyze_workflow_stats([zero], [], min_duration=0, repo="o/r",
+                                                workflows=[{"name": "CI", "file": "e2e.yml"}])[0]
+        self.assertEqual(zero_ok["Attempt耗时覆盖"], "1/1")
+        self.assertEqual(zero_ok["平均Attempt耗时(分钟)"], 0)
 
 
 class NightlyCohortTests(unittest.TestCase):
@@ -1233,16 +1277,16 @@ class NightlyCohortTests(unittest.TestCase):
         scheduled = next(r for r in rows if r["工作流文件"] == "e2e.yml" and r["统计范围"] == "定时 Nightly")
         self.assertEqual(scheduled["运行次数"], 2)
         self.assertEqual(scheduled["结论分布"], "failure: 1；unknown: 1")
-        self.assertEqual(scheduled["Runtime覆盖"], "1/2")
+        self.assertEqual(scheduled["Attempt耗时覆盖"], "1/2")
         self.assertEqual(scheduled["执行Attempt覆盖"], "1/2")
         gpu = next(r for r in rows if r["工作流文件"] == "gpu.yml" and r["统计范围"] == "定时 Nightly")
         self.assertEqual(gpu["运行次数"], 0)
-        self.assertIsNone(gpu["平均E2E(分钟)"])
+        self.assertIsNone(gpu["平均Attempt耗时(分钟)"])
         self.assertEqual(sum(r["运行次数"] for r in rows), len(runs))
         report = MODULE.build_report_mode_data({"o/r": {"runs": runs, "jobs": [job]}}, {"o/r": entries})
         metrics = {r["指标"]: r for r in report["Management Metrics"]}
-        self.assertEqual(metrics["定时 Nightly E2E覆盖"]["数值"], "0/0")
-        self.assertEqual(metrics["定时 Nightly E2E分布 <60m"]["说明"], "无达标样本，不计算占比")
+        self.assertEqual(metrics["定时 Nightly Attempt耗时覆盖"]["数值"], "0/0")
+        self.assertEqual(metrics["定时 Nightly Attempt耗时分布 <60m"]["说明"], "无达标样本，不计算占比")
 
     def test_schedule_buckets_keep_success_and_duration_threshold(self):
         entries = [{"name": "CI", "file": "e2e.yml", "comparison_name": "Nightly"}]
@@ -1255,8 +1299,8 @@ class NightlyCohortTests(unittest.TestCase):
             runs.append(run)
         metrics = {r["指标"]: r for r in MODULE.build_report_mode_data(
             {"o/r": {"runs": runs, "jobs": []}}, {"o/r": entries}, 5)["Management Metrics"]}
-        self.assertEqual(metrics["定时 Nightly E2E覆盖"]["数值"], "1/3")
-        self.assertEqual(metrics["定时 Nightly E2E分布 <60m"]["数值"], 1)
-        self.assertEqual(metrics["定时 Nightly E2E分布 <60m"]["说明"], "100.0%")
-        self.assertEqual(metrics["全部触发 Workflow E2E分布 120-240m"]["数值"], 1)
+        self.assertEqual(metrics["定时 Nightly Attempt耗时覆盖"]["数值"], "1/3")
+        self.assertEqual(metrics["定时 Nightly Attempt耗时分布 <60m"]["数值"], 1)
+        self.assertEqual(metrics["定时 Nightly Attempt耗时分布 <60m"]["说明"], "100.0%")
+        self.assertEqual(metrics["全部触发 Attempt耗时分布 120-240m"]["数值"], 1)
         self.assertEqual(MODULE.workflow_group_key(runs[0], "o/r", [])[3], "全部触发")
